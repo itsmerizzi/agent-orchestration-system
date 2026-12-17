@@ -1,8 +1,9 @@
 import logging
-from typing import TypedDict
+from typing import Annotated, TypedDict
 
-from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
 
 from app.tools import TOOLS
 
@@ -38,31 +39,49 @@ class State(TypedDict, total=False):
     question: str
     next: str
     answer: str
+    # conversation so far (questions, answers, tool calls and results); persisted per thread_id by the checkpointer
+    messages: Annotated[list, add_messages]
 
 
-def build_graph(supervisor_llm, worker_llm, logs_llm):
+def _transcript(messages) -> str:
+    turns = [m for m in messages if m.type in ("human", "ai") and m.content]
+    return "\n".join(f"{'User' if m.type == 'human' else 'Assistant'}: {m.content}" for m in turns)
+
+
+def build_graph(supervisor_llm, worker_llm, logs_llm, checkpointer=None):
     def supervisor(state: State) -> State:
-        reply = _text(supervisor_llm.invoke(SUPERVISOR_PROMPT + state["question"])).lower()
+        history = state.get("messages", [])
+        prompt = SUPERVISOR_PROMPT + state["question"]
+        if history:
+            prompt = SUPERVISOR_PROMPT.replace("the request below", "the new request below, given the conversation so far") + (
+                f"{_transcript(history)}\n\nNew request: {state['question']}"
+            )
+        reply = _text(supervisor_llm.invoke(prompt)).lower()
         # shortcut: unknown reply falls back to the general worker, revisit with a retry or escalation
-        return {"next": next((a for a in AGENTS if a in reply), "worker")}
+        return {"next": next((a for a in AGENTS if a in reply), "worker"), "messages": [HumanMessage(state["question"])]}
 
     def worker(state: State) -> State:
-        return {"answer": _text(worker_llm.invoke(WORKER_PROMPT + state["question"]))}
+        answer = _text(worker_llm.invoke([SystemMessage(WORKER_PROMPT), *state["messages"]]))
+        return {"answer": answer, "messages": [AIMessage(answer)]}
 
     def logs(state: State) -> State:
         llm = logs_llm.bind_tools(list(TOOLS.values()))
-        messages = [SystemMessage(LOGS_PROMPT), HumanMessage(state["question"])]
+        # the tool calls and results stay in the thread, so follow-up questions can use the data
+        messages = [SystemMessage(LOGS_PROMPT), *state["messages"]]
+        start = len(messages)
         for _ in range(MAX_TOOL_STEPS):
             reply = llm.invoke(messages)
             messages.append(reply)
             if not reply.tool_calls:
-                return {"answer": _text(reply)}
+                answer = _text(reply)
+                return {"answer": answer, "messages": [*messages[start:-1], AIMessage(answer)]}
             for call in reply.tool_calls:
                 log.info("tool call: %s(%s)", call["name"], call["args"])
                 result = TOOLS[call["name"]].invoke(call["args"]) if call["name"] in TOOLS else "unknown tool"
                 log.info("tool result: %s", result)
                 messages.append(ToolMessage(result, tool_call_id=call["id"]))
-        return {"answer": "Stopped: too many tool calls without a final answer."}
+        answer = "Stopped: too many tool calls without a final answer."
+        return {"answer": answer, "messages": [*messages[start:], AIMessage(answer)]}
 
     g = StateGraph(State)
     g.add_node("supervisor", supervisor)
@@ -72,4 +91,4 @@ def build_graph(supervisor_llm, worker_llm, logs_llm):
     g.add_conditional_edges("supervisor", lambda s: s["next"], {a: a for a in AGENTS})
     g.add_edge("worker", END)
     g.add_edge("logs", END)
-    return g.compile()
+    return g.compile(checkpointer=checkpointer)

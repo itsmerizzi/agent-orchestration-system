@@ -4,9 +4,9 @@ A multi-agent system built with Python and LangGraph: a supervisor agent delegat
 
 The demo use case is incident triage (DevOps) on fictional alerts, logs and runbooks.
 
-Status: stage 2 (supervisor + logs agent with database tools + general worker, CLI only)
+Status: stage 3 (supervisor + logs agent with database tools + general worker, conversations persisted in PostgreSQL, CLI only)
 
-## Run it (stage 2)
+## Run it (stage 3)
 
 Requires Docker with Compose. Inference is CPU only; expect seconds per answer with the default model.
 
@@ -21,6 +21,13 @@ docker compose exec ollama ollama pull qwen3:4b-instruct-2507-q4_K_M
 docker compose run --rm app "what is wrong with alert 123?"
 docker compose run --rm app "What is a CrashLoopBackOff and how do I usually debug it?"
 
+# Conversations: every run prints `[thread <id>]`. Pass that id with --thread to continue the same
+# conversation, even after the container was stopped or the whole stack restarted. Without --thread
+# a new conversation starts.
+docker compose run --rm app --thread demo "what is wrong with alert 123?"
+docker compose down && docker compose up -d ollama postgres   # restart; volumes are kept
+docker compose run --rm app --thread demo "which deploy caused it?"
+
 # Tests (no Ollama needed; they start PostgreSQL and use a throwaway seeded database)
 docker compose run --rm tests
 
@@ -31,5 +38,7 @@ docker compose down
 The fictional data (services, alerts 123-125, logs) lives in `data/seed.sql` and is loaded into the `pgdata` volume the first time PostgreSQL starts. To reseed after editing it: `docker compose down -v` (this also deletes the Ollama model volume, so pull the model again), or remove only the `pgdata` volume with `docker volume rm agent-orchestration-system_pgdata`.
 
 Tools (`backend/app/tools.py`): `get_alert(alert_id)`, `get_service_status(service)`, `search_logs(service, query)`. All use parameterized SQL. The first answer after a while is slower because Ollama loads the model; a tool-using answer makes several model calls (one per tool step plus the final answer).
+
+Persistence: the LangGraph PostgreSQL checkpointer (`langgraph-checkpoint-postgres`) stores the conversation per `thread_id` in the same database (tables created on first run, kept in the `pgdata` volume). The history holds the questions, answers and the logs agent's tool calls and results; the supervisor and agents see it on follow-up questions. `docker compose down -v` deletes all conversations.
 
 To change the model, edit `config/agents.yaml` (one model per agent), pull the new model with `ollama pull`, and run again. No rebuild is needed.
