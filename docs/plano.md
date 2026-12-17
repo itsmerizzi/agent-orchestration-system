@@ -18,7 +18,7 @@ Três capacidades são o centro do projeto:
 
 - PC sem GPU dedicada (Intel iGPU), 14 GB de RAM, cerca de 5 GB livres. Inferência só em CPU.
 - Portanto: modelos de 1 a 4 bilhões de parâmetros quantizados, um modelo carregado por vez, respostas lentas (segundos por passo, não milissegundos).
-- Modelo inicial (decisão do dono): **`qwen3:4b`** (cerca de 2,6 GB) para todos os agentes. Ele tem suporte a tool calling no Ollama. Se a memória ou a velocidade não permitirem, o dono decide se desce para `qwen3:1.7b`; a troca nunca é feita em silêncio.
+- Modelo inicial (decisão do dono): **`qwen3:4b-instruct-2507-q4_K_M`** (cerca de 2,6 GB) para todos os agentes. Ele tem suporte a tool calling no Ollama. Se a memória ou a velocidade não permitirem, o dono decide se desce para `qwen3:1.7b`; a troca nunca é feita em silêncio.
 - O modelo de **cada agente fica em configuração** (`config/agents.yaml`), nunca no código. Trocar por outro modelo do Ollama, Claude ou OpenAI deve exigir só mudar a configuração e fornecer a chave, sem alterar código.
 - Consequência de projeto: poucos agentes, poucas ferramentas, prompts curtos, limite de passos por execução e *timeouts* generosos.
 
@@ -88,7 +88,7 @@ flowchart LR
 
 ## 5. Agentes e ferramentas
 
-Todos usam o mesmo modelo (`qwen3:4b`) no início, mas cada um lê o seu próprio modelo da configuração.
+Todos usam o mesmo modelo (`qwen3:4b-instruct-2507-q4_K_M`) no início, mas cada um lê o seu próprio modelo da configuração.
 
 | Agente | Papel | Ferramentas |
 |---|---|---|
@@ -153,7 +153,7 @@ Além disso, o supervisor pode pedir escalonamento por conta própria (por exemp
 | Área | Tecnologia |
 |---|---|
 | Orquestração | Python + LangGraph |
-| LLM | Ollama (local, CPU), `qwen3:4b`, configurável por agente |
+| LLM | Ollama (local, CPU), `qwen3:4b-instruct-2507-q4_K_M`, configurável por agente |
 | API | FastAPI |
 | Fila | Redis + Celery |
 | Banco e checkpoints | PostgreSQL |
@@ -286,7 +286,7 @@ Disponibilidade estimada: aproximadamente **7 horas por semana**, um estágio po
 ### Respondidas pelo dono
 
 1. **Caso de uso:** opção C, triagem de incidentes (DevOps).
-2. **Modelo inicial:** `qwen3:4b` para todos os agentes.
+2. **Modelo inicial:** `qwen3:4b-instruct-2507-q4_K_M` para todos os agentes. O `qwen3:4b` padrão do Ollama sempre "pensa" e levou 4 a 6 minutos por resposta em CPU, então foi trocado pela variante sem raciocínio.
 3. **Idioma do demo:** inglês (alertas, logs, runbooks, prompts e respostas).
 
 ### Em aberto
@@ -302,4 +302,4 @@ Disponibilidade estimada: aproximadamente **7 horas por semana**, um estágio po
 
 ---
 
-**Resumo:** o projeto será um sistema multiagente local e conteinerizado para triagem de incidentes: um supervisor LangGraph delega a agentes de logs, runbooks e relatório, que usam ferramentas sobre dados fictícios; o estado fica no PostgreSQL, a memória semântica no ChromaDB, as runs rodam em segundo plano com Redis e Celery, e uma interface React permite enviar alertas, acompanhar o progresso e aprovar ou rejeitar ações perigosas. O modelo de cada agente é configurável, começando com `qwen3:4b` no Ollama, sem nenhum custo.
+**Resumo:** o projeto será um sistema multiagente local e conteinerizado para triagem de incidentes: um supervisor LangGraph delega a agentes de logs, runbooks e relatório, que usam ferramentas sobre dados fictícios; o estado fica no PostgreSQL, a memória semântica no ChromaDB, as runs rodam em segundo plano com Redis e Celery, e uma interface React permite enviar alertas, acompanhar o progresso e aprovar ou rejeitar ações perigosas. O modelo de cada agente é configurável, começando com `qwen3:4b-instruct-2507-q4_K_M` no Ollama, sem nenhum custo.
