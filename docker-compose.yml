@@ -1,0 +1,31 @@
+services:
+  ollama:
+    image: ollama/ollama:0.40.23
+    environment:
+      OLLAMA_MAX_LOADED_MODELS: "1"
+      OLLAMA_KEEP_ALIVE: 10m
+    volumes:
+      - ollama:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  app:
+    build: ./backend
+    environment:
+      OLLAMA_BASE_URL: http://ollama:11434
+      AGENTS_CONFIG: /app/config/agents.yaml
+    volumes:
+      - ./config:/app/config:ro
+    depends_on:
+      ollama:
+        condition: service_healthy
+
+  tests:
+    build: ./backend
+    entrypoint: ["python", "-m", "pytest", "-q"]
+
+volumes:
+  ollama:
