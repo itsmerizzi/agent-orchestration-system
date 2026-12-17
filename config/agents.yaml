@@ -1,0 +1,5 @@
+# Model used by each agent. Change a name here to change the model; no code change needed.
+supervisor:
+  model: qwen3:4b
+worker:
+  model: qwen3:4b
