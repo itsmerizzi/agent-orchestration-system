@@ -5,3 +5,5 @@ langchain-ollama==1.2.0
 psycopg[binary]==3.2.9
 pyyaml==6.0.5
 pytest==9.2.0
+chromadb==1.0.15
+tokenizers==0.21.4

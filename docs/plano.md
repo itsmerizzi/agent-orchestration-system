@@ -224,6 +224,8 @@ Nó de escalonamento com `interrupt()`, regras determinísticas (ação destruti
 
 Agente de runbooks com `search_runbooks`, runbooks fictícios indexados, e `save_incident` / `recall_similar_incidents`.
 
+Decisões da implementação: embeddings com a função padrão do Chroma (MiniLM em ONNX, roda no container do app, sem modelo de embedding no Ollama); runbooks em `data/runbooks/*.md`, indexados a cada início por *upsert* (idempotente); o incidente é gravado no nó de relatório quando há decisão humana (aprovada ou rejeitada), e a recuperação acontece no supervisor a cada pergunta nova.
+
 **Pronto quando:** um alerta é respondido com base nos runbooks do ChromaDB; um incidente resolvido com decisão humana é gravado e, em um alerta parecido depois, é recuperado e citado no contexto do supervisor.
 
 ### Estágio 6: execução em segundo plano (Redis + Celery)
