@@ -1,3 +1,4 @@
+import logging
 import os
 import sys
 
@@ -22,7 +23,9 @@ def main() -> None:
     question = " ".join(sys.argv[1:])
     with open(os.environ.get("AGENTS_CONFIG", "/app/config/agents.yaml")) as f:
         config = yaml.safe_load(f)
-    graph = build_graph(make_llm(config["supervisor"]["model"]), make_llm(config["worker"]["model"]))
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    graph = build_graph(*(make_llm(config[a]["model"]) for a in ("supervisor", "worker", "logs")))
     result = graph.invoke({"question": question})
     print(f"[supervisor -> {result['next']}]")
     print(result["answer"])

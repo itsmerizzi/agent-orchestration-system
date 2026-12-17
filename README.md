@@ -4,9 +4,9 @@ A multi-agent system built with Python and LangGraph: a supervisor agent delegat
 
 The demo use case is incident triage (DevOps) on fictional alerts, logs and runbooks.
 
-Status: stage 1 (supervisor + one worker, CLI only)
+Status: stage 2 (supervisor + logs agent with database tools + general worker, CLI only)
 
-## Run it (stage 1)
+## Run it (stage 2)
 
 Requires Docker with Compose. Inference is CPU only; expect seconds per answer with the default model.
 
@@ -15,14 +15,21 @@ Requires Docker with Compose. Inference is CPU only; expect seconds per answer w
 docker compose up -d ollama
 docker compose exec ollama ollama pull qwen3:4b-instruct-2507-q4_K_M
 
-# 2. Ask a question: the supervisor delegates to the worker, the answer is printed
-docker compose run --rm app "checkout-api is returning 5xx errors after the last deploy. What should I check first?"
+# 2. Ask a question. The supervisor picks an agent and the answer is printed.
+#    Questions about alerts, services or logs go to the logs agent, which queries PostgreSQL
+#    (tool calls and results appear in the log lines on stderr). Other questions go to the worker.
+docker compose run --rm app "what is wrong with alert 123?"
+docker compose run --rm app "What is a CrashLoopBackOff and how do I usually debug it?"
 
-# Tests (no Ollama needed)
+# Tests (no Ollama needed; they start PostgreSQL and use a throwaway seeded database)
 docker compose run --rm tests
 
-# Stop Ollama when done
+# Stop containers when done (volumes are kept)
 docker compose down
 ```
+
+The fictional data (services, alerts 123-125, logs) lives in `data/seed.sql` and is loaded into the `pgdata` volume the first time PostgreSQL starts. To reseed after editing it: `docker compose down -v` (this also deletes the Ollama model volume, so pull the model again), or remove only the `pgdata` volume with `docker volume rm agent-orchestration-system_pgdata`.
+
+Tools (`backend/app/tools.py`): `get_alert(alert_id)`, `get_service_status(service)`, `search_logs(service, query)`. All use parameterized SQL. The first answer after a while is slower because Ollama loads the model; a tool-using answer makes several model calls (one per tool step plus the final answer).
 
 To change the model, edit `config/agents.yaml` (one model per agent), pull the new model with `ollama pull`, and run again. No rebuild is needed.

@@ -3,3 +3,5 @@ supervisor:
   model: qwen3:4b-instruct-2507-q4_K_M
 worker:
   model: qwen3:4b-instruct-2507-q4_K_M
+logs:
+  model: qwen3:4b-instruct-2507-q4_K_M
