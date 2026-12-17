@@ -18,8 +18,8 @@ Três capacidades são o centro do projeto:
 
 - PC sem GPU dedicada (Intel iGPU), 14 GB de RAM, cerca de 5 GB livres. Inferência só em CPU.
 - Portanto: modelos de 1 a 4 bilhões de parâmetros quantizados, um modelo carregado por vez, respostas lentas (segundos por passo, não milissegundos).
-- Primeiro modelo: família **Qwen3** com suporte a tool calling no Ollama. Começar com `qwen3:1.7b` (cerca de 1,4 GB) e testar `qwen3:4b` (cerca de 2,6 GB) se a memória permitir.
-- O modelo de **cada agente fica em configuração** (arquivo YAML ou variáveis de ambiente), nunca no código. Trocar por outro modelo do Ollama, Claude ou OpenAI deve exigir só mudar a configuração e fornecer a chave, sem alterar código.
+- Modelo inicial (decisão do dono): **`qwen3:4b`** (cerca de 2,6 GB) para todos os agentes. Ele tem suporte a tool calling no Ollama. Se a memória ou a velocidade não permitirem, o dono decide se desce para `qwen3:1.7b`; a troca nunca é feita em silêncio.
+- O modelo de **cada agente fica em configuração** (`config/agents.yaml`), nunca no código. Trocar por outro modelo do Ollama, Claude ou OpenAI deve exigir só mudar a configuração e fornecer a chave, sem alterar código.
 - Consequência de projeto: poucos agentes, poucas ferramentas, prompts curtos, limite de passos por execução e *timeouts* generosos.
 
 ## 3. Caso de uso da demonstração
@@ -28,11 +28,15 @@ Opções avaliadas (todas funcionam com dados fictícios, sem serviços externos
 
 | Opção | Descrição | Prós | Contras |
 |---|---|---|---|
-| **A. Central de suporte ao cliente** | Chegam tickets ("meu pedido não chegou", "quero reembolso"). O supervisor delega a agentes que consultam pedidos, buscam na base de conhecimento e redigem a resposta. Reembolsos grandes ou casos ambíguos vão para um humano. | Escalonamento humano é natural e fácil de explicar; dados fictícios simples; fácil de demonstrar em 2 minutos | Tema comum, então o diferencial precisa vir da execução |
-| **B. Assistente de pesquisa e relatório** | Um pedido de pesquisa é dividido entre agente pesquisador, redator e revisor. O humano aprova o rascunho final. | Mostra bem a delegação em cadeia | Precisa de fontes de dados; modelos pequenos escrevem mal; escalonamento fica artificial |
+| A. Central de suporte ao cliente | Chegam tickets ("meu pedido não chegou", "quero reembolso"). O supervisor delega a agentes que consultam pedidos, buscam na base de conhecimento e redigem a resposta. | Escalonamento humano natural; dados simples | Tema comum |
+| B. Assistente de pesquisa e relatório | Um pedido de pesquisa é dividido entre pesquisador, redator e revisor. | Mostra bem a delegação em cadeia | Precisa de fontes; escalonamento artificial |
 | **C. Triagem de incidentes (DevOps)** | Um alerta chega; agentes leem logs fictícios e runbooks e propõem uma ação. Ações perigosas exigem aprovação humana. | Combina com perfil de backend/infra; aprovação humana é muito realista | Exige simular logs e sistemas; mais trabalho para montar os dados |
 
-**Recomendação: opção A, central de suporte ao cliente.** Os dados são fáceis de fabricar (pedidos, clientes, artigos de FAQ), as ferramentas são simples (consultar, buscar, calcular, redigir), e o escalonamento humano acontece por regras de negócio claras (valor do reembolso, cliente reincidente, baixa confiança). Isso permite um *demo* convincente mesmo com um modelo pequeno.
+**Decisão do dono: opção C, triagem de incidentes (DevOps).** A opção A (central de suporte) foi descartada.
+
+Como funciona o demo: chega um alerta fictício (por exemplo, "checkout-api: taxa de erros 5xx acima de 5%"). O supervisor delega a agentes que consultam logs fictícios, buscam o runbook do serviço e propõem uma ação (reiniciar o serviço, reverter um deploy etc.). Ações com risco, como reiniciar ou reverter um serviço crítico em produção, nunca são executadas sozinhas: viram uma **proposta** que um humano aprova ou rejeita. Nada toca sistemas reais; logs, runbooks, alertas e serviços são todos inventados.
+
+**Idioma do demo (decisão do dono): inglês.** Alertas, logs, runbooks, prompts e respostas dos agentes são em inglês. Só este arquivo (`docs/plano.md`) fica em português.
 
 ## 4. Arquitetura
 
@@ -44,9 +48,9 @@ flowchart LR
     CELERY --> GRAPH[Grafo LangGraph]
 
     subgraph GRAPH_BOX[Grafo LangGraph]
-        SUP[Supervisor] --> TRI[Agente de pedidos]
-        SUP --> KB[Agente de conhecimento]
-        SUP --> RES[Agente de resposta]
+        SUP[Supervisor] --> LOGS[Agente de logs]
+        SUP --> RUN[Agente de runbooks]
+        SUP --> REP[Agente de relatório]
         SUP --> HUM{{Escalonamento humano}}
     end
 
@@ -68,36 +72,36 @@ flowchart LR
 | Celery worker | Executar o grafo em segundo plano; retomar runs pausadas |
 | LangGraph | Define o supervisor, os agentes, as ferramentas e os pontos de pausa |
 | Ollama | Serve os modelos locais; um modelo configurável por agente |
-| PostgreSQL | Checkpoints do LangGraph, histórico de runs, tickets e dados fictícios |
-| ChromaDB | Memória de longo prazo: base de conhecimento e casos resolvidos anteriores |
+| PostgreSQL | Checkpoints do LangGraph, histórico de runs, alertas, serviços e logs fictícios |
+| ChromaDB | Memória de longo prazo: runbooks e incidentes resolvidos anteriormente |
 
 ### Fluxo principal
 
-1. O usuário cria um ticket na UI (ou por CLI nos primeiros estágios).
+1. O usuário envia um alerta ou pergunta de incidente na UI (ou por CLI nos primeiros estágios).
 2. A API grava a run como `QUEUED` e enfileira um job no Celery via Redis.
-3. O worker carrega o grafo e executa. O supervisor lê o ticket e as memórias relevantes.
+3. O worker carrega o grafo e executa. O supervisor lê o alerta e as memórias relevantes (incidentes parecidos).
 4. O supervisor delega a um agente; o agente chama ferramentas (tool calling) e devolve o resultado ao supervisor.
 5. O supervisor repete até ter o necessário, ou decide escalar para um humano.
 6. No escalonamento, o grafo chama `interrupt()`, o checkpoint é salvo no PostgreSQL e a run vira `WAITING_HUMAN`. O worker fica livre.
 7. O humano responde na UI; a API enfileira um job que retoma o grafo com `Command(resume=...)` a partir do checkpoint.
-8. A resposta final é gravada, a run vira `DONE`, e o caso resolvido é salvo na memória de longo prazo.
+8. O relatório final do incidente é gravado, a run vira `DONE`, e o incidente resolvido é salvo na memória de longo prazo.
 
 ## 5. Agentes e ferramentas
 
-Todos usam o mesmo modelo no início, mas cada um lê o seu próprio modelo da configuração.
+Todos usam o mesmo modelo (`qwen3:4b`) no início, mas cada um lê o seu próprio modelo da configuração.
 
 | Agente | Papel | Ferramentas |
 |---|---|---|
-| **Supervisor** | Entende o ticket, escolhe o próximo agente, decide quando terminar ou escalar. Não executa ferramentas de negócio. | Nenhuma de negócio; só "delegar para X", "finalizar" e "escalar" |
-| **Agente de pedidos** | Responde sobre pedidos, entregas e reembolsos | `get_order(order_id)`, `get_customer(customer_id)`, `calc_refund(order_id)` |
-| **Agente de conhecimento** | Responde com base em políticas e FAQ | `search_knowledge(query)` (ChromaDB), `recall_similar_cases(query)` (ChromaDB) |
-| **Agente de resposta** | Redige a resposta final ao cliente com o que foi apurado | `save_case(summary)` (grava na memória de longo prazo) |
+| **Supervisor** | Entende o alerta, escolhe o próximo agente, decide quando terminar ou escalar. Não executa ferramentas de negócio. | Nenhuma de negócio; só "delegar para X", "finalizar" e "escalar" |
+| **Agente de logs** | Investiga o que aconteceu: estado do alerta, do serviço e logs recentes | `get_alert(alert_id)`, `get_service_status(service)`, `search_logs(service, query)` |
+| **Agente de runbooks** | Responde com base nos runbooks e em incidentes parecidos já resolvidos | `search_runbooks(query)` (ChromaDB), `recall_similar_incidents(query)` (ChromaDB) |
+| **Agente de relatório** | Escreve o resumo do incidente (causa provável, evidências, ação recomendada) | `save_incident(summary)` (grava na memória de longo prazo) |
 
 Decisões de simplicidade:
 
 - Supervisor e delegação implementados com LangGraph explícito (nós e arestas condicionais) em vez de abstrações prontas, para entender e mostrar o fluxo. A saída do supervisor é estruturada e curta (nome do próximo agente), o que ajuda modelos pequenos.
-- Ferramentas são funções Python simples com esquema tipado. Dados fictícios ficam no PostgreSQL.
-- Ferramentas de escrita sensíveis (por exemplo `issue_refund`) só existem como **proposta**; quem aprova é um humano.
+- Ferramentas são funções Python simples com esquema tipado. Alertas, serviços e logs fictícios ficam no PostgreSQL; runbooks fictícios ficam no ChromaDB.
+- Ferramentas de ação sensíveis (por exemplo `restart_service`, `rollback_deploy`) só existem como **proposta**; quem aprova é um humano. Mesmo aprovadas, nada é executado de verdade: o demo apenas registra a decisão.
 
 ## 6. Memória
 
@@ -105,9 +109,9 @@ Decisões de simplicidade:
 |---|---|---|
 | Estado da execução (curto prazo) | PostgreSQL via checkpointer do LangGraph | Mensagens, passo atual, ponto de pausa; permite retomar após pausa ou queda |
 | Histórico | PostgreSQL | Runs, eventos, decisões humanas, auditoria |
-| Longo prazo (semântica) | ChromaDB | Artigos da base de conhecimento e casos resolvidos, recuperados por similaridade |
+| Longo prazo (semântica) | ChromaDB | Runbooks e incidentes resolvidos, recuperados por similaridade |
 
-O ciclo de aprendizado é simples: casos resolvidos (incluindo a decisão do humano) são gravados no ChromaDB e recuperados em tickets futuros semelhantes. Isso mostra memória que realmente muda o comportamento do sistema.
+O ciclo de aprendizado é simples: incidentes resolvidos (incluindo a decisão do humano) são gravados no ChromaDB e recuperados em alertas futuros semelhantes. Isso mostra memória que realmente muda o comportamento do sistema.
 
 ## 7. Escalonamento para um humano
 
@@ -117,16 +121,16 @@ O escalonamento é uma **pausa de verdade**, não uma mensagem no log: o grafo p
 
 Regras determinísticas, avaliadas no código (não só pelo modelo):
 
-1. Reembolso acima de um limite configurável (exemplo: R$ 200).
-2. Cliente com muitos reembolsos recentes (suspeita de abuso).
-3. Pedido ou cliente não encontrado depois de tentar as ferramentas.
+1. Ação proposta é destrutiva ou com impacto (reiniciar, reverter deploy, reduzir réplicas) em serviço de produção marcado como crítico (lista configurável, por exemplo `payments-api`).
+2. Incidente recorrente: o mesmo serviço teve muitos incidentes recentes (suspeita de problema de fundo, não de um reinício simples).
+3. Alerta ou serviço não encontrado depois de tentar as ferramentas.
 4. Limite de passos ou de tentativas do supervisor atingido (o agente está em loop).
 
-Além disso, o supervisor pode pedir escalonamento por conta própria (por exemplo, o ticket é ambíguo). Como modelos pequenos erram, as regras do código são a rede de segurança.
+Além disso, o supervisor pode pedir escalonamento por conta própria (por exemplo, o alerta é ambíguo ou os logs se contradizem). Como modelos pequenos erram, as regras do código são a rede de segurança.
 
 ### Como funciona
 
-1. O nó de escalonamento chama `interrupt()` com um *payload*: resumo, motivo, ação proposta e opções (aprovar, rejeitar, editar).
+1. O nó de escalonamento chama `interrupt()` com um *payload*: resumo do incidente, motivo, ação proposta e opções (aprovar, rejeitar, editar).
 2. O checkpoint fica no PostgreSQL; a run vira `WAITING_HUMAN`; o worker é liberado.
 3. A UI lista os escalonamentos pendentes. O humano escolhe uma opção e, se quiser, escreve uma observação.
 4. A API grava a decisão e enfileira o job de retomada.
@@ -149,7 +153,7 @@ Além disso, o supervisor pode pedir escalonamento por conta própria (por exemp
 | Área | Tecnologia |
 |---|---|
 | Orquestração | Python + LangGraph |
-| LLM | Ollama (local, CPU), modelo Qwen3 pequeno, configurável por agente |
+| LLM | Ollama (local, CPU), `qwen3:4b`, configurável por agente |
 | API | FastAPI |
 | Fila | Redis + Celery |
 | Banco e checkpoints | PostgreSQL |
@@ -175,7 +179,7 @@ agent-orchestration-system/
 ├── frontend/
 ├── config/
 │   └── agents.yaml        # modelo e parâmetros de cada agente
-├── data/                  # dados fictícios e base de conhecimento
+├── data/                  # alertas, logs e runbooks fictícios
 ├── docs/
 │   ├── plano.md
 │   └── decisions/
@@ -198,27 +202,27 @@ Docker Compose com Ollama, e um container Python com um supervisor e um agente t
 
 ### Estágio 2: tool calling e segundo agente
 
-Adicionar PostgreSQL com dados fictícios (clientes, pedidos), o agente de pedidos com `get_order`, `get_customer` e `calc_refund`, e o supervisor escolhendo entre dois agentes.
+Adicionar PostgreSQL com dados fictícios (serviços, alertas, logs), o agente de logs com `get_alert`, `get_service_status` e `search_logs`, e o supervisor escolhendo entre dois agentes.
 
-**Pronto quando:** a pergunta "onde está o pedido 123?" faz o supervisor delegar ao agente de pedidos, a ferramenta é chamada e a resposta traz os dados reais do banco; as chamadas de ferramenta aparecem no log.
+**Pronto quando:** a pergunta "what is wrong with alert 123?" faz o supervisor delegar ao agente de logs, a ferramenta é chamada e a resposta traz os dados reais do banco; as chamadas de ferramenta aparecem no log.
 
 ### Estágio 3: persistência do estado
 
 Checkpointer do LangGraph no PostgreSQL e identificador de conversa (`thread_id`).
 
-**Pronto quando:** é possível encerrar o container no meio de uma conversa, subir de novo e continuar a mesma conversa pelo `thread_id`, com o histórico preservado.
+**Pronto quando:** é possível encerrar o container no meio de uma investigação, subir de novo e continuar a mesma conversa pelo `thread_id`, com o histórico preservado.
 
 ### Estágio 4: escalonamento humano por CLI
 
-Nó de escalonamento com `interrupt()`, regras determinísticas (limite de reembolso) e comando de CLI para listar pendências e responder.
+Nó de escalonamento com `interrupt()`, regras determinísticas (ação destrutiva em serviço crítico) e comando de CLI para listar pendências e responder.
 
-**Pronto quando:** um pedido de reembolso acima do limite pausa a run; o processo pode ser encerrado; depois, um comando de CLI aprova ou rejeita e a run retoma de onde parou, com a decisão refletida na resposta final.
+**Pronto quando:** um incidente em que a ação proposta é reiniciar ou reverter um serviço crítico pausa a run; o processo pode ser encerrado; depois, um comando de CLI aprova ou rejeita e a run retoma de onde parou, com a decisão refletida no relatório final.
 
 ### Estágio 5: memória de longo prazo (ChromaDB)
 
-Agente de conhecimento com `search_knowledge`, base de FAQ fictícia indexada, e `save_case` / `recall_similar_cases`.
+Agente de runbooks com `search_runbooks`, runbooks fictícios indexados, e `save_incident` / `recall_similar_incidents`.
 
-**Pronto quando:** uma pergunta sobre política é respondida com base nos artigos do ChromaDB; um caso resolvido com decisão humana é gravado e, em um ticket parecido depois, é recuperado e citado no contexto do supervisor.
+**Pronto quando:** um alerta é respondido com base nos runbooks do ChromaDB; um incidente resolvido com decisão humana é gravado e, em um alerta parecido depois, é recuperado e citado no contexto do supervisor.
 
 ### Estágio 6: execução em segundo plano (Redis + Celery)
 
@@ -234,19 +238,19 @@ Eventos de progresso (agente atual, ferramenta chamada, estado) publicados no Re
 
 ### Estágio 8: frontend, parte 1 (iniciar e acompanhar)
 
-React (Vite, em container): formulário de novo ticket, lista de runs e tela de detalhe com a linha do tempo de progresso.
+React (Vite, em container): formulário de novo alerta, lista de runs e tela de detalhe com a linha do tempo de progresso.
 
-**Pronto quando:** pelo navegador é possível criar um ticket e ver, ao vivo, qual agente está trabalhando e quais ferramentas foram chamadas, até a resposta final.
+**Pronto quando:** pelo navegador é possível enviar um alerta e ver, ao vivo, qual agente está trabalhando e quais ferramentas foram chamadas, até o relatório final.
 
 ### Estágio 9: frontend, parte 2 (escalonamento)
 
 Fila de escalonamentos pendentes, tela de decisão (aprovar, rejeitar, editar com observação) e atualização imediata da run.
 
-**Pronto quando:** o fluxo completo funciona só pelo navegador: ticket de reembolso alto, run pausada, humano decide na UI, run retoma e termina; a decisão fica registrada no histórico.
+**Pronto quando:** o fluxo completo funciona só pelo navegador: alerta em serviço crítico, run pausada, humano decide na UI, run retoma e termina; a decisão fica registrada no histórico.
 
 ### Estágio 10: qualidade e avaliação
 
-Testes automatizados com LLM falso (fluxo do grafo, regras de escalonamento, pausa e retomada), um pequeno conjunto de casos de avaliação com o modelo real (ex.: 10 tickets e o resultado esperado) e logs estruturados com `run_id`.
+Testes automatizados com LLM falso (fluxo do grafo, regras de escalonamento, pausa e retomada), um pequeno conjunto de casos de avaliação com o modelo real (ex.: 10 alertas e o resultado esperado) e logs estruturados com `run_id`.
 
 **Pronto quando:** `docker compose run tests` passa sem precisar do Ollama, e um comando de avaliação imprime a taxa de acerto de delegação e de escalonamento com o modelo real.
 
@@ -277,19 +281,25 @@ Registrar ADRs curtos em `docs/decisions/`, por exemplo:
 
 Disponibilidade estimada: aproximadamente **7 horas por semana**, um estágio por semana (cerca de 11 semanas até o estágio 11). A prioridade é aprender construindo; cada estágio deve terminar com algo executável e um commit.
 
-## 14. Perguntas em aberto para o dono
+## 14. Decisões já tomadas e perguntas em aberto
 
-1. **Caso de uso:** confirma a opção A (central de suporte)? Ou prefere B ou C?
-2. **Modelo inicial:** começar com `qwen3:1.7b` (mais leve) e subir para `qwen3:4b` se couber na memória? Qual limite de RAM o Ollama pode usar?
-3. **Idioma do demo:** tickets e respostas em português ou em inglês? (O código e a documentação do repositório ficam em inglês.) Modelos pequenos costumam ir melhor em inglês.
-4. **Dados e ferramentas:** quer que a base fictícia tenha tamanho pequeno (algumas dezenas de pedidos e artigos) mesmo? Isso basta para o demo.
-5. **Embeddings do ChromaDB:** usar um modelo de embeddings pequeno do próprio Ollama (por exemplo `nomic-embed-text`) ou o modelo padrão do ChromaDB? O primeiro exige um segundo modelo carregado.
-6. **Frontend:** TypeScript ou JavaScript puro no React? Alguma biblioteca de UI preferida (ou CSS simples)?
-7. **Progresso em tempo real:** SSE (recomendado, mais simples) ou WebSocket?
-8. **Troca de provedor:** o estágio 11 deve incluir um teste real com Claude ou OpenAI, ou basta provar a troca entre dois modelos do Ollama?
-9. **Autenticação:** sem login na primeira versão (uso local), certo?
-10. **Licença e nome do repositório público:** qual licença (por exemplo MIT) e qual nome no GitHub?
+### Respondidas pelo dono
+
+1. **Caso de uso:** opção C, triagem de incidentes (DevOps).
+2. **Modelo inicial:** `qwen3:4b` para todos os agentes.
+3. **Idioma do demo:** inglês (alertas, logs, runbooks, prompts e respostas).
+
+### Em aberto
+
+1. **Limite de RAM do Ollama:** qual limite de RAM o container do Ollama pode usar? (Hoje: cerca de 5 GB livres.)
+2. **Dados e ferramentas:** quer que a base fictícia tenha tamanho pequeno (algumas dezenas de alertas, serviços e runbooks) mesmo? Isso basta para o demo.
+3. **Embeddings do ChromaDB:** usar um modelo de embeddings pequeno do próprio Ollama (por exemplo `nomic-embed-text`) ou o modelo padrão do ChromaDB? O primeiro exige um segundo modelo carregado.
+4. **Frontend:** TypeScript ou JavaScript puro no React? Alguma biblioteca de UI preferida (ou CSS simples)?
+5. **Progresso em tempo real:** SSE (recomendado, mais simples) ou WebSocket?
+6. **Troca de provedor:** o estágio 11 deve incluir um teste real com Claude ou OpenAI, ou basta provar a troca entre dois modelos do Ollama?
+7. **Autenticação:** sem login na primeira versão (uso local), certo?
+8. **Licença e nome do repositório público:** qual licença (por exemplo MIT) e qual nome no GitHub?
 
 ---
 
-**Resumo:** o projeto será um sistema multiagente local e conteinerizado: um supervisor LangGraph delega a agentes de pedidos, conhecimento e resposta, que usam ferramentas; o estado fica no PostgreSQL, a memória semântica no ChromaDB, as runs rodam em segundo plano com Redis e Celery, e uma interface React permite iniciar runs, acompanhar o progresso e responder escalonamentos humanos. O modelo de cada agente é configurável, começando com um Qwen3 pequeno no Ollama, sem nenhum custo.
+**Resumo:** o projeto será um sistema multiagente local e conteinerizado para triagem de incidentes: um supervisor LangGraph delega a agentes de logs, runbooks e relatório, que usam ferramentas sobre dados fictícios; o estado fica no PostgreSQL, a memória semântica no ChromaDB, as runs rodam em segundo plano com Redis e Celery, e uma interface React permite enviar alertas, acompanhar o progresso e aprovar ou rejeitar ações perigosas. O modelo de cada agente é configurável, começando com `qwen3:4b` no Ollama, sem nenhum custo.
