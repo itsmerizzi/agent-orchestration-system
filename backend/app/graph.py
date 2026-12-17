@@ -1,11 +1,13 @@
 import logging
+import re
 from typing import Annotated, TypedDict
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
+from langgraph.types import interrupt
 
-from app.tools import TOOLS
+from app.tools import TOOLS, service_tier
 
 log = logging.getLogger("agents")
 
@@ -28,6 +30,13 @@ LOGS_PROMPT = (
     "never guess. Check the alert, then the service, then search its logs. "
     "Then answer briefly with the likely cause, based only on the data."
 )
+ACTIONS = ("restart", "rollback", "scale_up", "none")
+DESTRUCTIVE = {"restart", "rollback"}  # on a critical service these always need a human
+PROPOSE_PROMPT = (
+    "Based on the investigation below, propose at most one remediation action. "
+    "Reply with only `<action> <service>`, where action is one of: restart, rollback, scale_up, none. "
+    "Example: restart checkout-api\n\nInvestigation: "
+)
 
 
 def _text(msg) -> str:
@@ -41,6 +50,8 @@ class State(TypedDict, total=False):
     answer: str
     # conversation so far (questions, answers, tool calls and results); persisted per thread_id by the checkpointer
     messages: Annotated[list, add_messages]
+    action: dict  # proposed action: {"action": ..., "service": ...}
+    decision: dict  # {"status": "approved" | "rejected" | "not_required", "note": ...}
 
 
 def _transcript(messages) -> str:
@@ -83,12 +94,55 @@ def build_graph(supervisor_llm, worker_llm, logs_llm, checkpointer=None):
         answer = "Stopped: too many tool calls without a final answer."
         return {"answer": answer, "messages": [*messages[start:], AIMessage(answer)]}
 
+    def propose(state: State) -> State:
+        reply = _text(logs_llm.invoke(PROPOSE_PROMPT + state["answer"])).lower()
+        action = next((a for a in ACTIONS if a in reply), "none")
+        service = re.search(r"[a-z0-9]+(?:-[a-z0-9]+)+", reply.replace(action, ""))
+        log.info("proposed action: %s", reply.strip())
+        return {"action": {"action": action, "service": service.group() if service else None}}
+
+    def escalate(state: State) -> State:
+        action = state["action"]
+        # deterministic rule, the model never decides whether a human is needed
+        if action["action"] in DESTRUCTIVE and service_tier(action["service"]) == "critical":
+            log.info("escalating to a human: %s on critical service %s", action["action"], action["service"])
+            decision = interrupt(
+                {
+                    "reason": f"{action['action']} on critical service {action['service']}",
+                    "action": action,
+                    "summary": state["answer"],
+                    "options": ["approve", "reject"],
+                }
+            )
+            return {"decision": decision}
+        return {"decision": {"status": "not_required", "note": ""}}
+
+    def report(state: State) -> State:
+        action, decision = state["action"], state["decision"]
+        line = f"Proposed action: {action['action']} {action['service']}."
+        if decision["status"] == "approved":
+            line += " Human decision: approved. Action recorded (nothing is executed in this demo)."
+        elif decision["status"] == "rejected":
+            line += " Human decision: rejected. Action NOT taken."
+        else:
+            line += " No human approval required; action recorded (nothing is executed in this demo)."
+        if decision.get("note"):
+            line += f" Note: {decision['note']}"
+        answer = f"{state['answer']}\n\n{line}"
+        return {"answer": answer, "messages": [AIMessage(line)]}
+
     g = StateGraph(State)
     g.add_node("supervisor", supervisor)
     g.add_node("worker", worker)
     g.add_node("logs", logs)
+    g.add_node("propose", propose)
+    g.add_node("escalate", escalate)
+    g.add_node("report", report)
     g.add_edge(START, "supervisor")
     g.add_conditional_edges("supervisor", lambda s: s["next"], {a: a for a in AGENTS})
     g.add_edge("worker", END)
-    g.add_edge("logs", END)
+    g.add_edge("logs", "propose")
+    g.add_conditional_edges("propose", lambda s: "end" if s["action"]["action"] == "none" or not s["action"]["service"] else "escalate", {"end": END, "escalate": "escalate"})
+    g.add_edge("escalate", "report")
+    g.add_edge("report", END)
     return g.compile(checkpointer=checkpointer)

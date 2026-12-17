@@ -4,9 +4,9 @@ A multi-agent system built with Python and LangGraph: a supervisor agent delegat
 
 The demo use case is incident triage (DevOps) on fictional alerts, logs and runbooks.
 
-Status: stage 3 (supervisor + logs agent with database tools + general worker, conversations persisted in PostgreSQL, CLI only)
+Status: stage 4 (supervisor + logs agent with database tools + general worker, conversations persisted in PostgreSQL, human escalation by CLI)
 
-## Run it (stage 3)
+## Run it (stage 4)
 
 Requires Docker with Compose. Inference is CPU only; expect seconds per answer with the default model.
 
@@ -40,5 +40,18 @@ The fictional data (services, alerts 123-125, logs) lives in `data/seed.sql` and
 Tools (`backend/app/tools.py`): `get_alert(alert_id)`, `get_service_status(service)`, `search_logs(service, query)`. All use parameterized SQL. The first answer after a while is slower because Ollama loads the model; a tool-using answer makes several model calls (one per tool step plus the final answer).
 
 Persistence: the LangGraph PostgreSQL checkpointer (`langgraph-checkpoint-postgres`) stores the conversation per `thread_id` in the same database (tables created on first run, kept in the `pgdata` volume). The history holds the questions, answers and the logs agent's tool calls and results; the supervisor and agents see it on follow-up questions. `docker compose down -v` deletes all conversations.
+
+Human escalation: after the logs agent answers, it proposes at most one action (`restart`, `rollback`, `scale_up` or `none`). A fixed rule in the code, not the model, decides whether a human is needed: `restart` or `rollback` on a service whose tier is `critical` in the database pauses the run with LangGraph `interrupt()`. The state stays in the PostgreSQL checkpointer, so the container can exit. Any other action (or a non-critical service) is recorded without asking. Nothing is ever executed; the demo only records the decision in the final report.
+
+```sh
+# Run that ends paused (the proposal comes from the model, so wording matters with a 4B model)
+docker compose run --rm app --thread demo "what is wrong with alert 123? Search its logs for 'timeout' and propose restarting or rolling back the service if that would help."
+# -> [paused: waiting for a human to approve or reject: restart on critical service checkout-api]
+
+docker compose run --rm app --pending                                    # list runs waiting for a human
+docker compose run --rm app --approve demo --note "off-peak window"      # or: --reject demo --note "too risky"
+```
+
+The decision resumes the same thread in a new container; the report ends with the proposed action, the human decision and the note. Alert 124 (`email-worker`, standard tier) proposes a restart that needs no approval. Known limits: the action is parsed from a one-line model reply (a model that proposes `none` or an unknown service ends without escalation), only the two destructive actions on critical services escalate (the other rules in `docs/plano.md` section 7 are later work), and `--pending` scans all threads.
 
 To change the model, edit `config/agents.yaml` (one model per agent), pull the new model with `ollama pull`, and run again. No rebuild is needed.

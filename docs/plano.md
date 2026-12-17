@@ -218,6 +218,8 @@ Nó de escalonamento com `interrupt()`, regras determinísticas (ação destruti
 
 **Pronto quando:** um incidente em que a ação proposta é reiniciar ou reverter um serviço crítico pausa a run; o processo pode ser encerrado; depois, um comando de CLI aprova ou rejeita e a run retoma de onde parou, com a decisão refletida no relatório final.
 
+**Como ficou (nota de implementação):** a ação proposta não é uma ferramenta; depois do agente de logs, um nó `propose` pede ao modelo uma linha `<ação> <serviço>` (`restart`, `rollback`, `scale_up` ou `none`) e o código faz o *parse*. O nó `escalate` aplica a regra no código (`restart` ou `rollback` em serviço com tier `critical` no banco) e só então chama `interrupt()`; o nó `report` escreve a decisão no relatório sem passar pelo modelo. CLI: `--pending`, `--approve THREAD` e `--reject THREAD` (com `--note`). Neste estágio só a regra 1 da seção 7 existe; o supervisor ainda não pede escalonamento por conta própria e a opção "editar" fica para depois. O relatório final ainda não passa por um agente de relatório (estágio 5 em diante).
+
 ### Estágio 5: memória de longo prazo (ChromaDB)
 
 Agente de runbooks com `search_runbooks`, runbooks fictícios indexados, e `save_incident` / `recall_similar_incidents`.

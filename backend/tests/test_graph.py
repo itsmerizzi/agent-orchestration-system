@@ -30,7 +30,7 @@ def test_supervisor_delegates_to_worker():
 def test_supervisor_delegates_to_logs_and_tool_is_called(caplog):
     caplog.set_level("INFO")
     call = AIMessage(content="", tool_calls=[{"name": "get_alert", "args": {"alert_id": 123}, "id": "1"}])
-    graph = build_graph(fake("logs"), fake(), fake(call, "Pool exhausted."))
+    graph = build_graph(fake("logs"), fake(), fake(call, "Pool exhausted.", "none"))
     result = graph.invoke({"question": "what is wrong with alert 123?"})
     assert result["next"] == "logs"
     assert result["answer"] == "Pool exhausted."
@@ -75,9 +75,9 @@ def turn(thread_id, question, supervisor, worker, logs):
 
 def test_history_survives_new_graph_and_connection_on_same_thread():
     tid = str(uuid.uuid4())
-    turn(tid, "what is wrong with alert 123?", fake("logs"), fake(), fake("Pool exhausted."))
+    turn(tid, "what is wrong with alert 123?", fake("logs"), fake(), fake("Pool exhausted.", "none"))
     RecordingChat.seen.clear()
-    result = turn(tid, "which deploy caused it?", fake("logs"), fake(), RecordingChat(messages=iter([AIMessage("Deploy 42.")])))
+    result = turn(tid, "which deploy caused it?", fake("logs"), fake(), RecordingChat(messages=iter([AIMessage("Deploy 42."), AIMessage("none")])))
     assert [m.content for m in result["messages"]] == [
         "what is wrong with alert 123?",
         "Pool exhausted.",
