@@ -42,4 +42,10 @@ def search_logs(service: str, query: str) -> str:
     )
 
 
+def service_tier(service: str) -> str | None:
+    """Tier of a service from the database (not an agent tool); None when the service is unknown."""
+    rows = _query("SELECT tier FROM services WHERE name = %s", (service,))
+    return rows[0]["tier"] if rows else None
+
+
 TOOLS = {t.name: t for t in (get_alert, get_service_status, search_logs)}
