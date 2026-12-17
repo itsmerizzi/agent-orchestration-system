@@ -28,18 +28,38 @@ services:
       timeout: 3s
       retries: 20
 
+  chroma:
+    image: chromadb/chroma:1.0.15
+    environment:
+      IS_PERSISTENT: "TRUE"
+      PERSIST_DIRECTORY: /data
+      ANONYMIZED_TELEMETRY: "FALSE"
+    volumes:
+      - chromadata:/data
+    healthcheck:
+      # the image has no curl; open a TCP connection to the API port
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/localhost/8000"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
   app:
     build: ./backend
     environment:
+      CHROMA_HOST: chroma
+      ANONYMIZED_TELEMETRY: "FALSE"
       OLLAMA_BASE_URL: http://ollama:11434
       AGENTS_CONFIG: /app/config/agents.yaml
       DATABASE_URL: postgresql://triage:triage@postgres:5432/triage
     volumes:
       - ./config:/app/config:ro
+      - ./data/runbooks:/app/data/runbooks:ro
     depends_on:
       ollama:
         condition: service_healthy
       postgres:
+        condition: service_healthy
+      chroma:
         condition: service_healthy
 
   tests:
@@ -58,3 +78,4 @@ services:
 volumes:
   ollama:
   pgdata:
+  chromadata:

@@ -4,9 +4,9 @@ A multi-agent system built with Python and LangGraph: a supervisor agent delegat
 
 The demo use case is incident triage (DevOps) on fictional alerts, logs and runbooks.
 
-Status: stage 4 (supervisor + logs agent with database tools + general worker, conversations persisted in PostgreSQL, human escalation by CLI)
+Status: stage 5 (supervisor + logs agent with database tools + runbooks agent + general worker, conversations persisted in PostgreSQL, human escalation by CLI, long-term memory in ChromaDB)
 
-## Run it (stage 4)
+## Run it (stage 5)
 
 Requires Docker with Compose. Inference is CPU only; expect seconds per answer with the default model.
 
@@ -20,6 +20,8 @@ docker compose exec ollama ollama pull qwen3:4b-instruct-2507-q4_K_M
 #    (tool calls and results appear in the log lines on stderr). Other questions go to the worker.
 docker compose run --rm app "what is wrong with alert 123?"
 docker compose run --rm app "What is a CrashLoopBackOff and how do I usually debug it?"
+# How-to questions about a problem are answered from the runbooks stored in ChromaDB (runbooks agent)
+docker compose run --rm app "How do I handle a CrashLoopBackOff?"
 
 # Conversations: every run prints `[thread <id>]`. Pass that id with --thread to continue the same
 # conversation, even after the container was stopped or the whole stack restarted. Without --thread
@@ -53,5 +55,11 @@ docker compose run --rm app --approve demo --note "off-peak window"      # or: -
 ```
 
 The decision resumes the same thread in a new container; the report ends with the proposed action, the human decision and the note. Alert 124 (`email-worker`, standard tier) proposes a restart that needs no approval. Known limits: the action is parsed from a one-line model reply (a model that proposes `none` or an unknown service ends without escalation), only the two destructive actions on critical services escalate (the other rules in `docs/plano.md` section 7 are later work), and `--pending` scans all threads.
+
+Long-term memory (ChromaDB, `app/memory.py`): the `chroma` service (pinned image, data in the `chromadata` volume) holds two collections, using Chroma's default embedding function (all-MiniLM-L6-v2, runs inside the app container; the model is downloaded when the image is built, no Ollama embedding model).
+- `runbooks`: the fictional runbooks in `data/runbooks/*.md` are upserted on every start (id = file name, so it is idempotent; edit a file and the next run updates it). The supervisor can route to the `runbooks` agent, which calls `search_runbooks(query)` and answers from the result. It has its own model entry in `config/agents.yaml`.
+- `incidents`: when a run ends with a human decision (approved or rejected), `save_incident` stores the question, the investigation, the proposed action, the decision and the note, keyed by thread id. On every new question the supervisor calls `recall_similar_incidents`; matches (cosine distance <= 0.6) are added to the supervisor's prompt and printed as `[recalled similar incident: ...]`.
+
+`docker compose down -v` also deletes the runbook index and all saved incidents. Known limits: only the supervisor sees the recalled incidents (the agents do not), similarity is on the question plus the investigation text so a very differently worded alert may not match, the 0.6 threshold was tuned on the demo data only, and a 4B model sometimes routes a how-to question to the logs agent.
 
 To change the model, edit `config/agents.yaml` (one model per agent), pull the new model with `ollama pull`, and run again. No rebuild is needed.

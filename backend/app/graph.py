@@ -3,16 +3,19 @@ import re
 from typing import Annotated, TypedDict
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.types import interrupt
 
+from app.memory import search_runbooks
 from app.tools import TOOLS, service_tier
 
 log = logging.getLogger("agents")
 
 AGENTS = {
-    "logs": "investigates alerts, service status and logs in the database",
+    "logs": "investigates a specific alert id or service by reading its status and logs in the database",
+    "runbooks": "answers how-to, procedure and \"how do I fix/handle X\" questions from the stored runbooks (no alert id needed)",
     "worker": "answers general DevOps questions",
 }
 MAX_TOOL_STEPS = 5
@@ -29,6 +32,10 @@ LOGS_PROMPT = (
     "You are a logs investigator. Use the tools to fetch real data about alerts, services and logs; "
     "never guess. Check the alert, then the service, then search its logs. "
     "Then answer briefly with the likely cause, based only on the data."
+)
+RUNBOOKS_PROMPT = (
+    "You answer from the team's runbooks. Call search_runbooks with the symptoms or topic, then answer briefly "
+    "using only what the runbooks say, and name the runbook you used. If nothing matches, say so."
 )
 ACTIONS = ("restart", "rollback", "scale_up", "none")
 DESTRUCTIVE = {"restart", "rollback"}  # on a critical service these always need a human
@@ -52,6 +59,7 @@ class State(TypedDict, total=False):
     messages: Annotated[list, add_messages]
     action: dict  # proposed action: {"action": ..., "service": ...}
     decision: dict  # {"status": "approved" | "rejected" | "not_required", "note": ...}
+    recalled: list  # similar past incidents from long-term memory, shown to the supervisor
 
 
 def _transcript(messages) -> str:
@@ -59,40 +67,59 @@ def _transcript(messages) -> str:
     return "\n".join(f"{'User' if m.type == 'human' else 'Assistant'}: {m.content}" for m in turns)
 
 
-def build_graph(supervisor_llm, worker_llm, logs_llm, checkpointer=None):
+def build_graph(supervisor_llm, worker_llm, logs_llm, checkpointer=None, runbooks_llm=None, memory=None):
+    """`memory` is the app.memory module (or a stand-in); without it the graph has no long-term memory."""
+
     def supervisor(state: State) -> State:
         history = state.get("messages", [])
+        recalled = memory.recall_similar_incidents(state["question"]) if memory else []
         prompt = SUPERVISOR_PROMPT + state["question"]
         if history:
             prompt = SUPERVISOR_PROMPT.replace("the request below", "the new request below, given the conversation so far") + (
                 f"{_transcript(history)}\n\nNew request: {state['question']}"
             )
+        if recalled:
+            prompt = prompt.replace(
+                "Reply with only the agent name.",
+                "Similar past incidents (with the human decision) are given for context. Reply with only the agent name.",
+            ) + "\n\nSimilar past incidents:\n" + "\n".join(f"- {r}" for r in recalled)
+            log.info("recalled %d similar incident(s)", len(recalled))
         reply = _text(supervisor_llm.invoke(prompt)).lower()
         # shortcut: unknown reply falls back to the general worker, revisit with a retry or escalation
-        return {"next": next((a for a in AGENTS if a in reply), "worker"), "messages": [HumanMessage(state["question"])]}
+        return {
+            "next": next((a for a in AGENTS if a in reply), "worker"),
+            "messages": [HumanMessage(state["question"])],
+            "recalled": recalled,
+        }
 
     def worker(state: State) -> State:
         answer = _text(worker_llm.invoke([SystemMessage(WORKER_PROMPT), *state["messages"]]))
         return {"answer": answer, "messages": [AIMessage(answer)]}
 
-    def logs(state: State) -> State:
-        llm = logs_llm.bind_tools(list(TOOLS.values()))
-        # the tool calls and results stay in the thread, so follow-up questions can use the data
-        messages = [SystemMessage(LOGS_PROMPT), *state["messages"]]
-        start = len(messages)
-        for _ in range(MAX_TOOL_STEPS):
-            reply = llm.invoke(messages)
-            messages.append(reply)
-            if not reply.tool_calls:
-                answer = _text(reply)
-                return {"answer": answer, "messages": [*messages[start:-1], AIMessage(answer)]}
-            for call in reply.tool_calls:
-                log.info("tool call: %s(%s)", call["name"], call["args"])
-                result = TOOLS[call["name"]].invoke(call["args"]) if call["name"] in TOOLS else "unknown tool"
-                log.info("tool result: %s", result)
-                messages.append(ToolMessage(result, tool_call_id=call["id"]))
-        answer = "Stopped: too many tool calls without a final answer."
-        return {"answer": answer, "messages": [*messages[start:], AIMessage(answer)]}
+    def tool_agent(base_llm, tools, prompt):
+        def node(state: State) -> State:
+            llm = base_llm.bind_tools(list(tools.values()))
+            # the tool calls and results stay in the thread, so follow-up questions can use the data
+            messages = [SystemMessage(prompt), *state["messages"]]
+            start = len(messages)
+            for _ in range(MAX_TOOL_STEPS):
+                reply = llm.invoke(messages)
+                messages.append(reply)
+                if not reply.tool_calls:
+                    answer = _text(reply)
+                    return {"answer": answer, "messages": [*messages[start:-1], AIMessage(answer)]}
+                for call in reply.tool_calls:
+                    log.info("tool call: %s(%s)", call["name"], call["args"])
+                    result = tools[call["name"]].invoke(call["args"]) if call["name"] in tools else "unknown tool"
+                    log.info("tool result: %s", result)
+                    messages.append(ToolMessage(result, tool_call_id=call["id"]))
+            answer = "Stopped: too many tool calls without a final answer."
+            return {"answer": answer, "messages": [*messages[start:], AIMessage(answer)]}
+
+        return node
+
+    logs = tool_agent(logs_llm, TOOLS, LOGS_PROMPT)
+    runbooks = tool_agent(runbooks_llm, {"search_runbooks": search_runbooks}, RUNBOOKS_PROMPT) if runbooks_llm else worker
 
     def propose(state: State) -> State:
         reply = _text(logs_llm.invoke(PROPOSE_PROMPT + state["answer"])).lower()
@@ -117,8 +144,13 @@ def build_graph(supervisor_llm, worker_llm, logs_llm, checkpointer=None):
             return {"decision": decision}
         return {"decision": {"status": "not_required", "note": ""}}
 
-    def report(state: State) -> State:
+    def report(state: State, config: RunnableConfig) -> State:
         action, decision = state["action"], state["decision"]
+        if memory and decision["status"] in ("approved", "rejected"):
+            memory.save_incident(
+                config["configurable"]["thread_id"], state["question"], state["answer"],
+                f"{action['action']} {action['service']}", decision["status"], decision.get("note", ""),
+            )
         line = f"Proposed action: {action['action']} {action['service']}."
         if decision["status"] == "approved":
             line += " Human decision: approved. Action recorded (nothing is executed in this demo)."
@@ -135,12 +167,14 @@ def build_graph(supervisor_llm, worker_llm, logs_llm, checkpointer=None):
     g.add_node("supervisor", supervisor)
     g.add_node("worker", worker)
     g.add_node("logs", logs)
+    g.add_node("runbooks", runbooks)
     g.add_node("propose", propose)
     g.add_node("escalate", escalate)
     g.add_node("report", report)
     g.add_edge(START, "supervisor")
     g.add_conditional_edges("supervisor", lambda s: s["next"], {a: a for a in AGENTS})
     g.add_edge("worker", END)
+    g.add_edge("runbooks", END)
     g.add_edge("logs", "propose")
     g.add_conditional_edges("propose", lambda s: "end" if s["action"]["action"] == "none" or not s["action"]["service"] else "escalate", {"end": END, "escalate": "escalate"})
     g.add_edge("escalate", "report")
