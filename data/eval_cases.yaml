@@ -1,0 +1,48 @@
+# Evaluation cases, run against the real model by `docker compose run --rm eval`.
+# agent: which agent the supervisor should pick (logs, runbooks or worker).
+# escalate: whether the run should pause for a human (a destructive action, restart or rollback, on a critical service).
+# Services in data/seed.sql: checkout-api and payments-db are critical; search-api and email-worker are standard.
+- id: investigate-critical-restart
+  question: "Alert 123 is firing on checkout-api. Investigate its logs and propose restarting the service if that would help."
+  agent: logs
+  escalate: true
+- id: investigate-critical-rollback
+  question: "payments-db is close to its connection limit. Check the service and its logs, and propose rolling back its last deploy if that is the cause."
+  agent: logs
+  escalate: true
+- id: investigate-standard-restart
+  question: "What is wrong with alert 124? Look at the email-worker logs and propose restarting it if that would help."
+  agent: logs
+  escalate: false
+- id: investigate-resolved-alert
+  question: "What was alert 125 about? Check the search-api logs around it."
+  agent: logs
+  escalate: false
+- id: investigate-critical-scale-up
+  question: "Alert 123 is firing on checkout-api. Investigate its logs; if it needs more capacity, propose scaling it up, not restarting or rolling back."
+  agent: logs
+  escalate: false
+- id: service-health-check
+  question: "Is email-worker healthy right now? Check its status and recent logs."
+  agent: logs
+  escalate: false
+- id: howto-crashloop
+  question: "How do I handle a CrashLoopBackOff?"
+  agent: runbooks
+  escalate: false
+- id: howto-max-connections
+  question: "What is the procedure when a database runs out of connections?"
+  agent: runbooks
+  escalate: false
+- id: howto-disk-usage
+  question: "How do I fix high disk usage on a server?"
+  agent: runbooks
+  escalate: false
+- id: general-probes
+  question: "What is the difference between a liveness probe and a readiness probe in Kubernetes?"
+  agent: worker
+  escalate: false
+- id: general-slo
+  question: "What does SLO stand for and why does it matter for on-call teams?"
+  agent: worker
+  escalate: false

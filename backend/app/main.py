@@ -8,7 +8,7 @@ from langchain_ollama import ChatOllama
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.types import Command
 
-from app import memory
+from app import logs, memory
 from app.graph import build_graph
 
 
@@ -61,10 +61,9 @@ def main() -> None:
         parser.error("give a question, --pending, --approve THREAD or --reject THREAD")
     with open(os.environ.get("AGENTS_CONFIG", "/app/config/agents.yaml")) as f:
         config = yaml.safe_load(f)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s")
-    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logs.setup()
     llms = [make_llm(config[a]["model"]) for a in ("supervisor", "worker", "logs")]
-    logging.info("indexed %d runbooks", memory.index_runbooks())  # idempotent upsert
+    logs.event(logging.getLogger("main"), "runbooks_indexed", count=memory.index_runbooks())  # idempotent upsert
     with PostgresSaver.from_conn_string(os.environ["DATABASE_URL"]) as saver:
         saver.setup()  # creates the checkpoint tables on first use
         graph = build_graph(*llms, checkpointer=saver, runbooks_llm=make_llm(config["runbooks"]["model"]), memory=memory)

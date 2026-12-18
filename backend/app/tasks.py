@@ -2,19 +2,24 @@ import logging
 import os
 
 from celery import Celery
-from celery.signals import worker_ready
+from celery.signals import setup_logging, worker_ready
 
-from app import memory, runs
+from app import logs, memory, runs
 
 celery = Celery("triage", broker=os.environ.get("CELERY_BROKER_URL", "redis://redis:6379/0"))
 # a run can wait for a model for minutes; acks_late + prefetch 1 keep a worker from hoarding queued runs
 celery.conf.update(worker_prefetch_multiplier=1, task_acks_late=True, broker_connection_retry_on_startup=True)
 
 
+@setup_logging.connect
+def _json_logs(**_):
+    logs.setup()  # replaces Celery's own log format
+
+
 @worker_ready.connect
 def _index_runbooks(**_):
     runs.setup()
-    logging.info("indexed %d runbooks", memory.index_runbooks())  # idempotent upsert
+    logs.event(logging.getLogger("tasks"), "runbooks_indexed", count=memory.index_runbooks())  # idempotent upsert
 
 
 def _execute(task, run_id: str, resume: bool) -> None:

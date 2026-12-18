@@ -1,6 +1,7 @@
 """Run records in PostgreSQL and the code that drives the graph for one run (used by the Celery tasks)."""
 import logging
 import os
+import time
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -13,6 +14,7 @@ from psycopg.rows import dict_row
 
 from app import events, memory
 from app.graph import MAX_TOOL_STEPS, build_graph
+from app.logs import event, run_id_var
 from app.main import make_llm
 
 log = logging.getLogger("runs")
@@ -105,6 +107,8 @@ def expire_due() -> None:
 
 def execute(run_id: str, resume: bool = False) -> None:
     """Run (or resume) the graph for a run and record the outcome. Called by a Celery task."""
+    run_id_var.set(run_id)
+    start = time.monotonic()
     run = get(run_id)
     update(run_id, status="RUNNING", escalation=None, error=None, expires_at=None)
     try:
@@ -132,8 +136,9 @@ def execute(run_id: str, resume: bool = False) -> None:
             update(run_id, status="WAITING_HUMAN", escalation=Jsonb(interrupts[0]), expires_at=expires)
         else:
             update(run_id, status="DONE", answer=state.values["answer"])
+        event(log, "run_executed", resume=resume, duration_ms=round((time.monotonic() - start) * 1000))
     except TRANSIENT:
         raise  # the Celery task decides whether to retry
     except Exception as e:
-        log.exception("run %s failed", run_id)
+        log.exception("run_failed")
         update(run_id, status="FAILED", error=f"{type(e).__name__}: {e}")

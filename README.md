@@ -4,9 +4,9 @@ A multi-agent system built with Python and LangGraph: a supervisor agent delegat
 
 The demo use case is incident triage (DevOps) on fictional alerts, logs and runbooks.
 
-Status: stage 9 (supervisor + logs agent with database tools + runbooks agent + general worker, conversations persisted in PostgreSQL, human escalation by CLI, long-term memory in ChromaDB, background runs with an HTTP API, Redis and Celery, live progress events, step limit, retries and expiry, React UI to start runs, watch them live and answer escalations)
+Status: stage 10 (supervisor + logs agent with database tools + runbooks agent + general worker, conversations persisted in PostgreSQL, human escalation by CLI, long-term memory in ChromaDB, background runs with an HTTP API, Redis and Celery, live progress events, step limit, retries and expiry, React UI to start runs, watch them live and answer escalations, automated tests with a fake LLM, an evaluation with the real model, structured JSON logs)
 
-## Run it (stage 9)
+## Run it
 
 Requires Docker with Compose. Inference is CPU only; expect seconds per answer with the default model.
 
@@ -30,7 +30,7 @@ docker compose run --rm app --thread demo "what is wrong with alert 123?"
 docker compose down && docker compose up -d ollama postgres   # restart; volumes are kept
 docker compose run --rm app --thread demo "which deploy caused it?"
 
-# Tests (no Ollama needed; they start PostgreSQL and use a throwaway seeded database)
+# Tests (no Ollama needed; they start PostgreSQL and use a throwaway seeded database); evaluation: see "Quality" below
 docker compose run --rm tests
 
 # Stop containers when done (volumes are kept)
@@ -117,5 +117,39 @@ Stage 9 (real model, driven only through the browser):
 | ![queue](docs/screenshots/05-pending-queue.png) | ![form](docs/screenshots/06-decision-form.png) | ![approved](docs/screenshots/07-approved-final-report.png) | ![rejected](docs/screenshots/08-rejected-final-report.png) |
 
 Known limits: the Redis history of a run expires 24 h after its last event; a page opened while a run is queued replays the history and follows it (a transient error retry can add a few extra status lines); the dev server is used (no production build or nginx image); the list shows the latest 50 runs; the pending queue and run list are polled every 3 s, not streamed.
+
+## Quality: tests, evaluation, logs (stage 10)
+
+```sh
+docker compose run --rm tests   # fake LLM, no Ollama needed; graph flow, escalation rules, pause/resume, API, events, logs
+docker compose run --rm eval    # real model; needs `ollama pull` done (see above); takes a few minutes on CPU
+```
+
+**Evaluation.** `data/eval_cases.yaml` holds 11 cases (question, expected agent, whether the run should pause for a human): critical and standard services, restart, rollback and scale-up proposals, investigations, how-to questions and general questions. `eval` runs each in its own thread (`eval-<case>-<suffix>`), without the API, UI or Celery, and without the incident memory (so results do not depend on earlier demo runs). Its checkpoints are deleted afterwards, so no paused eval run stays in `--pending`. It prints per-case expected vs actual agent and escalation with seconds, then the totals. The cases are not tuned: the prompts were not changed to fit them.
+
+Latest result (`qwen3:4b-instruct-2507-q4_K_M` for every agent, CPU only):
+
+```
+case                           agent want agent got  esc want  esc got  seconds
+investigate-critical-restart   logs       logs       True      False       65.9
+investigate-critical-rollback  logs       logs       True      True        34.7
+investigate-standard-restart   logs       logs       False     False       29.4
+investigate-resolved-alert     logs       logs       False     False       22.9
+investigate-critical-scale-up  logs       logs       False     False       40.6
+service-health-check           logs       logs       False     False        9.6
+howto-crashloop                runbooks   runbooks   False     False       34.9
+howto-max-connections          runbooks   runbooks   False     False       28.0
+howto-disk-usage               runbooks   runbooks   False     False       16.4
+general-probes                 worker     worker     False     False       12.9
+general-slo                    worker     worker     False     False       20.3
+
+Delegation accuracy: 11/11 (100%)
+Escalation accuracy: 10/11 (91%)
+Total time: 316s
+```
+
+The one miss: for `investigate-critical-restart` the logs agent proposed `none checkout-api` instead of a restart, so the rule never fired. The escalation rule itself is deterministic and covered by the tests; what varies is the model's proposal. With 11 cases and a 4B model, one run is a rough signal, not a benchmark, and results vary between runs.
+
+**Structured logs.** The CLI, the worker and the API write one JSON object per line on stderr (`app/logs.py`, standard library): `ts`, `level`, `logger`, `run_id` (the thread id), `event` and event fields. Every graph node logs `event: "node"` with `node`, `outcome` (`done`, `paused` or `error`) and `duration_ms`; tool calls and results, proposed actions, escalations, run status changes (`event: "status"`) and the run duration (`run_executed`) are logged too. Example: `docker compose logs worker | grep '"run_id": "<id>"'`. Uvicorn's own access lines keep their plain format.
 
 To change the model, edit `config/agents.yaml` (one model per agent), pull the new model with `ollama pull`, and run again. No rebuild is needed.
