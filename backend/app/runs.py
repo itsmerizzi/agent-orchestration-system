@@ -55,6 +55,11 @@ def create(run_id: str, question: str) -> None:
         conn.execute("INSERT INTO runs (id, question, status) VALUES (%s, %s, 'QUEUED')", (run_id, question))
 
 
+def list_recent(limit: int = 50) -> list[dict]:
+    with _connect() as conn:
+        return conn.execute("SELECT * FROM runs ORDER BY created_at DESC LIMIT %s", (limit,)).fetchall()
+
+
 def get(run_id: str) -> dict | None:
     with _connect() as conn:
         return conn.execute("SELECT * FROM runs WHERE id = %s", (run_id,)).fetchone()

@@ -158,7 +158,7 @@ Além disso, o supervisor pode pedir escalonamento por conta própria (por exemp
 | Fila | Redis + Celery |
 | Banco e checkpoints | PostgreSQL |
 | Memória semântica | ChromaDB |
-| Frontend | React (Vite) |
+| Frontend | React + TypeScript, Vite e Tailwind CSS (sem outra biblioteca de UI); testes com Vitest e Testing Library |
 | Execução | Docker e Docker Compose, sem instalar nada no host |
 | Testes | pytest, com um LLM falso (determinístico) nos testes automatizados |
 
@@ -246,7 +246,7 @@ Eventos de progresso (agente atual, ferramenta chamada, estado) publicados no Re
 
 ### Estágio 8: frontend, parte 1 (iniciar e acompanhar)
 
-React (Vite, em container): formulário de novo alerta, lista de runs e tela de detalhe com a linha do tempo de progresso.
+React + TypeScript (Vite, Tailwind, em container): formulário de novo alerta, lista de runs (novo `GET /runs`, mais recentes primeiro) e tela de detalhe com a linha do tempo de progresso (SSE). O navegador fala só com o servidor do Vite, que encaminha `/api` para a API (sem CORS). Escalonamentos aparecem como aviso somente leitura; responder é o estágio 9.
 
 **Pronto quando:** pelo navegador é possível enviar um alerta e ver, ao vivo, qual agente está trabalhando e quais ferramentas foram chamadas, até o relatório final.
 
@@ -302,7 +302,7 @@ Disponibilidade estimada: aproximadamente **7 horas por semana**, um estágio po
 1. **Limite de RAM do Ollama:** qual limite de RAM o container do Ollama pode usar? (Hoje: cerca de 5 GB livres.)
 2. **Dados e ferramentas:** quer que a base fictícia tenha tamanho pequeno (algumas dezenas de alertas, serviços e runbooks) mesmo? Isso basta para o demo.
 3. **Embeddings do ChromaDB:** usar um modelo de embeddings pequeno do próprio Ollama (por exemplo `nomic-embed-text`) ou o modelo padrão do ChromaDB? O primeiro exige um segundo modelo carregado.
-4. **Frontend:** TypeScript ou JavaScript puro no React? Alguma biblioteca de UI preferida (ou CSS simples)?
+4. **Frontend:** decidido: React + TypeScript, Vite e Tailwind CSS, sem outra biblioteca de UI.
 5. **Progresso em tempo real:** SSE (recomendado, mais simples) ou WebSocket?
 6. **Troca de provedor:** o estágio 11 deve incluir um teste real com Claude ou OpenAI, ou basta provar a troca entre dois modelos do Ollama?
 7. **Autenticação:** sem login na primeira versão (uso local), certo?

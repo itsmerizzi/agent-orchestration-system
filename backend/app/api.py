@@ -44,7 +44,7 @@ class Decision(BaseModel):
 
 
 def _view(run: dict) -> dict:
-    out = {k: run[k] for k in ("id", "status", "step", "created_at", "updated_at")}
+    out = {k: run[k] for k in ("id", "question", "status", "step", "created_at", "updated_at")}
     if run["status"] == "DONE":
         out["answer"] = run["answer"]
     if run["status"] == "WAITING_HUMAN":
@@ -69,6 +69,11 @@ def create_run(body: NewRun):
     runs.create(run_id, body.question)
     start_run.delay(run_id)
     return {"id": run_id, "status": "QUEUED"}
+
+
+@app.get("/runs")
+def list_runs():
+    return [_view(r) for r in runs.list_recent()]  # newest first
 
 
 @app.get("/runs/{run_id}")
