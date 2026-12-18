@@ -234,6 +234,8 @@ API FastAPI com `POST /runs` e `GET /runs/{id}`; o job roda no worker Celery; a 
 
 **Pronto quando:** `POST /runs` retorna imediatamente com o id, a run avança por `QUEUED`, `RUNNING` e `DONE` (consultável por `GET`), e uma run pausada é retomada por `POST /runs/{id}/resume` sem prender nenhum worker enquanto espera.
 
+**Como ficou (nota de implementação):** `POST /runs` grava a run (tabela `runs` no PostgreSQL, com o mesmo id do `thread_id`) como `QUEUED` e enfileira a task `start_run`; o worker marca `RUNNING`, executa o grafo com `stream` (o campo `step` guarda o último nó concluído) e termina em `DONE`, `WAITING_HUMAN` (a task acaba, o worker fica livre) ou `FAILED`. `POST /runs/{id}/resume` (`approve` ou `reject`, com `note` opcional) troca `WAITING_HUMAN` por `QUEUED` numa única atualização atômica (segunda chamada dá 409) e enfileira `resume_run`, que usa `Command(resume=...)`. Worker com concorrência 1. Sem retentativas, limite de passos nem `EXPIRED` (estágio 7). A CLI continua funcionando, mas não cria linhas em `runs`.
+
 ### Estágio 7: progresso em tempo real e robustez
 
 Eventos de progresso (agente atual, ferramenta chamada, estado) publicados no Redis e expostos por SSE; limite de passos, *timeouts*, retentativas do job e prazo de expiração do escalonamento.

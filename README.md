@@ -4,9 +4,9 @@ A multi-agent system built with Python and LangGraph: a supervisor agent delegat
 
 The demo use case is incident triage (DevOps) on fictional alerts, logs and runbooks.
 
-Status: stage 5 (supervisor + logs agent with database tools + runbooks agent + general worker, conversations persisted in PostgreSQL, human escalation by CLI, long-term memory in ChromaDB)
+Status: stage 6 (supervisor + logs agent with database tools + runbooks agent + general worker, conversations persisted in PostgreSQL, human escalation by CLI, long-term memory in ChromaDB, background runs with an HTTP API, Redis and Celery)
 
-## Run it (stage 5)
+## Run it (stage 6)
 
 Requires Docker with Compose. Inference is CPU only; expect seconds per answer with the default model.
 
@@ -61,5 +61,21 @@ Long-term memory (ChromaDB, `app/memory.py`): the `chroma` service (pinned image
 - `incidents`: when a run ends with a human decision (approved or rejected), `save_incident` stores the question, the investigation, the proposed action, the decision and the note, keyed by thread id. On every new question the supervisor calls `recall_similar_incidents`; matches (cosine distance <= 0.6) are added to the supervisor's prompt and printed as `[recalled similar incident: ...]`.
 
 `docker compose down -v` also deletes the runbook index and all saved incidents. Known limits: only the supervisor sees the recalled incidents (the agents do not), similarity is on the question plus the investigation text so a very differently worded alert may not match, the 0.6 threshold was tuned on the demo data only, and a 4B model sometimes routes a how-to question to the logs agent.
+
+## Background runs (HTTP API, Redis, Celery)
+
+`api` (FastAPI, host port 8765) only stores the run and queues a job in `redis`; the `worker` (Celery, concurrency 1) runs the same graph, PostgreSQL checkpointer and Chroma memory as the CLI. Run records live in the `runs` table (created on API start) with the states `QUEUED`, `RUNNING`, `WAITING_HUMAN`, `DONE` and `FAILED`. The run id is the LangGraph thread id.
+
+```sh
+docker compose up -d api worker      # also starts ollama, postgres, chroma and redis
+curl -X POST localhost:8765/runs -H 'content-type: application/json' -d '{"question": "what is wrong with alert 123? ..."}'
+# -> {"id":"<id>","status":"QUEUED"}   (HTTP 202, returns at once)
+curl localhost:8765/runs/<id>        # status, step (graph node that finished last), answer when DONE, escalation when WAITING_HUMAN
+curl -X POST localhost:8765/runs/<id>/resume -H 'content-type: application/json' -d '{"decision": "approve", "note": "off-peak window"}'   # or "reject"
+```
+
+When the graph hits `interrupt()` the task ends, the run becomes `WAITING_HUMAN` and the worker is free (`docker compose exec worker celery -A app.tasks inspect active` is empty). `resume` queues a second task that continues from the checkpoint. A resume of a run that is not waiting gives 409, an unknown id gives 404. The CLI still works and uses the same checkpoints, but it does not create `runs` rows.
+
+Known limits: no retries, no step limit and no expiry of waiting runs (stage 7); `step` is polled, not streamed; one worker with concurrency 1 because the CPU-only model is the bottleneck, so runs queue; the first run after the model was unloaded is slow while Ollama loads it (minutes when RAM is short); the API has no authentication.
 
 To change the model, edit `config/agents.yaml` (one model per agent), pull the new model with `ollama pull`, and run again. No rebuild is needed.
