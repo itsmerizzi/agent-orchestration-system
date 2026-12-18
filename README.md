@@ -4,9 +4,9 @@ A multi-agent system built with Python and LangGraph: a supervisor agent delegat
 
 The demo use case is incident triage (DevOps) on fictional alerts, logs and runbooks.
 
-Status: stage 7 (supervisor + logs agent with database tools + runbooks agent + general worker, conversations persisted in PostgreSQL, human escalation by CLI, long-term memory in ChromaDB, background runs with an HTTP API, Redis and Celery, live progress events, step limit, retries and expiry)
+Status: stage 8 (supervisor + logs agent with database tools + runbooks agent + general worker, conversations persisted in PostgreSQL, human escalation by CLI, long-term memory in ChromaDB, background runs with an HTTP API, Redis and Celery, live progress events, step limit, retries and expiry, React UI to start runs and watch them live)
 
-## Run it (stage 7)
+## Run it (stage 8)
 
 Requires Docker with Compose. Inference is CPU only; expect seconds per answer with the default model.
 
@@ -90,5 +90,24 @@ curl -N localhost:8765/runs/<id>/events
 - Expiry: a run that enters `WAITING_HUMAN` gets a deadline of `ESCALATION_TTL_SECONDS` (default 3600; env var read by `api` and `worker`). After it the API turns the run into `EXPIRED` (decision `expired`, the action is not taken) and `resume` returns 409. For a demo: `ESCALATION_TTL_SECONDS=30 docker compose up -d api worker`.
 
 Known limits: the step limit counts model calls of one tool agent, not the whole run; a retry of a run that failed half way restarts the graph from the start of the question (the conversation may then hold the question twice); the expiry is only recorded in `runs`, the paused checkpoint stays in PostgreSQL (so the CLI `--pending` still lists it); an SSE client may see the current `RUNNING` status twice right after connecting; one worker with concurrency 1 because the CPU-only model is the bottleneck, so runs queue; the first run after the model was unloaded is slow while Ollama loads it (minutes when RAM is short); the API has no authentication.
+
+## Web UI (stage 8)
+
+React + TypeScript (Vite, Tailwind CSS) in `frontend/`, served by the Vite dev server in the `frontend` container. The browser only talks to that server; it proxies `/api/*` to the `api` service, so no CORS setup is needed.
+
+```sh
+docker compose up -d frontend worker   # also starts api, ollama, postgres, chroma and redis
+# open http://localhost:5173
+docker compose run --rm --no-deps frontend npm test   # frontend tests (Vitest + Testing Library)
+```
+
+- Home: a form to start a run (`POST /runs`) and the list of runs, newest first (`GET /runs`, polled every 3 s).
+- Run page (`#/runs/<id>`): a live timeline from the SSE endpoint (status changes, which agent started, which tool was called with which arguments) and the final report when the run is `DONE`. A run that is `WAITING_HUMAN` or `EXPIRED` shows a read-only notice; answering escalations in the UI is stage 9 (use `POST /runs/<id>/resume` until then).
+
+| New alert | Live timeline | Waiting for a human (read-only) | Final report |
+| --- | --- | --- | --- |
+| ![form](docs/screenshots/01-new-alert-form.png) | ![timeline](docs/screenshots/02-live-timeline.png) | ![waiting](docs/screenshots/03-waiting-human-read-only.png) | ![done](docs/screenshots/04-done-final-report.png) |
+
+Known limits: the stream only carries events published after the page connects (plus the current status), so opening a finished run shows just its final status and report, and a page opened mid-run misses the earlier events; the dev server is used (no production build or nginx image); the list shows the latest 50 runs.
 
 To change the model, edit `config/agents.yaml` (one model per agent), pull the new model with `ollama pull`, and run again. No rebuild is needed.

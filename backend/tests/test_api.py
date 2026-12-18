@@ -101,6 +101,14 @@ def test_invalid_decision_and_empty_question_are_422(client):
     assert client.post(f"/runs/{uuid.uuid4()}/resume", json={"decision": "maybe"}).status_code == 422
 
 
+def test_list_runs_is_newest_first_and_includes_the_question(client, monkeypatch):
+    monkeypatch.setattr(api.start_run, "delay", lambda run_id: None)  # leave the runs QUEUED
+    ids = [client.post("/runs", json={"question": f"q{i}"}).json()["id"] for i in range(3)]
+    listed = client.get("/runs").json()
+    assert [r["id"] for r in listed[:3]] == ids[::-1]
+    assert listed[0]["question"] == "q2" and listed[0]["status"] == "QUEUED"
+
+
 def test_graph_error_marks_run_failed(client, monkeypatch):
     monkeypatch.setattr(runs, "make_llm", lambda m: 1 / 0)
     rid = client.post("/runs", json=CHECKOUT).json()["id"]

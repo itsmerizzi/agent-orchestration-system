@@ -112,6 +112,16 @@ services:
       redis:
         condition: service_healthy
 
+  frontend:
+    build: ./frontend
+    ports:
+      - "5173:5173"
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules  # keep the image's node_modules, not the host folder
+    depends_on:
+      - api
+
   tests:
     build: ./backend
     entrypoint: ["python", "-m", "pytest", "-q"]
