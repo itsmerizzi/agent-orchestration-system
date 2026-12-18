@@ -4,9 +4,9 @@ A multi-agent system built with Python and LangGraph: a supervisor agent delegat
 
 The demo use case is incident triage (DevOps) on fictional alerts, logs and runbooks.
 
-Status: stage 6 (supervisor + logs agent with database tools + runbooks agent + general worker, conversations persisted in PostgreSQL, human escalation by CLI, long-term memory in ChromaDB, background runs with an HTTP API, Redis and Celery)
+Status: stage 7 (supervisor + logs agent with database tools + runbooks agent + general worker, conversations persisted in PostgreSQL, human escalation by CLI, long-term memory in ChromaDB, background runs with an HTTP API, Redis and Celery, live progress events, step limit, retries and expiry)
 
-## Run it (stage 6)
+## Run it (stage 7)
 
 Requires Docker with Compose. Inference is CPU only; expect seconds per answer with the default model.
 
@@ -64,7 +64,7 @@ Long-term memory (ChromaDB, `app/memory.py`): the `chroma` service (pinned image
 
 ## Background runs (HTTP API, Redis, Celery)
 
-`api` (FastAPI, host port 8765) only stores the run and queues a job in `redis`; the `worker` (Celery, concurrency 1) runs the same graph, PostgreSQL checkpointer and Chroma memory as the CLI. Run records live in the `runs` table (created on API start) with the states `QUEUED`, `RUNNING`, `WAITING_HUMAN`, `DONE` and `FAILED`. The run id is the LangGraph thread id.
+`api` (FastAPI, host port 8765) only stores the run and queues a job in `redis`; the `worker` (Celery, concurrency 1) runs the same graph, PostgreSQL checkpointer and Chroma memory as the CLI. Run records live in the `runs` table (created on API start) with the states `QUEUED`, `RUNNING`, `WAITING_HUMAN`, `DONE`, `FAILED` and `EXPIRED`. The run id is the LangGraph thread id.
 
 ```sh
 docker compose up -d api worker      # also starts ollama, postgres, chroma and redis
@@ -76,6 +76,19 @@ curl -X POST localhost:8765/runs/<id>/resume -H 'content-type: application/json'
 
 When the graph hits `interrupt()` the task ends, the run becomes `WAITING_HUMAN` and the worker is free (`docker compose exec worker celery -A app.tasks inspect active` is empty). `resume` queues a second task that continues from the checkpoint. A resume of a run that is not waiting gives 409, an unknown id gives 404. The CLI still works and uses the same checkpoints, but it does not create `runs` rows.
 
-Known limits: no retries, no step limit and no expiry of waiting runs (stage 7); `step` is polled, not streamed; one worker with concurrency 1 because the CPU-only model is the bottleneck, so runs queue; the first run after the model was unloaded is slow while Ollama loads it (minutes when RAM is short); the API has no authentication.
+### Progress events, step limit, retries and expiry (stage 7)
+
+`GET /runs/{id}/events` is a Server-Sent Events stream. The Celery task publishes events to a Redis stream per run (`status` changes, `agent` = a graph node started, `tool` = a tool was called with its arguments), each with a UTC timestamp. The first event is always the current status (so a late client is oriented); then the new events follow. The stream ends when the run reaches `DONE`, `FAILED`, `EXPIRED` or `WAITING_HUMAN` (reconnect after a resume), with a `: keepalive` comment every 15 s of silence.
+
+```sh
+curl -N localhost:8765/runs/<id>/events
+```
+
+- Step limit: a tool agent (logs, runbooks) may make at most `MAX_STEPS` model calls per question (default 5, env var of the `worker`). Hitting it does not fail the run: it pauses as `WAITING_HUMAN` with the reason `step limit reached ...`, and approve or reject (with a note) only records the human's decision in the answer.
+- Timeouts: every model call has a client timeout of `MODEL_TIMEOUT_SECONDS` (default 300, generous for CPU inference).
+- Retries: a transient error (Ollama not reachable, model call timed out, database connection lost) puts the run back to `QUEUED` and Celery retries the task up to 3 times with 5 s, 10 s, 20 s backoff, then the run is `FAILED` (`gave up after 3 retries`). Any other error is a logic error: `FAILED` at once, no retry.
+- Expiry: a run that enters `WAITING_HUMAN` gets a deadline of `ESCALATION_TTL_SECONDS` (default 3600; env var read by `api` and `worker`). After it the API turns the run into `EXPIRED` (decision `expired`, the action is not taken) and `resume` returns 409. For a demo: `ESCALATION_TTL_SECONDS=30 docker compose up -d api worker`.
+
+Known limits: the step limit counts model calls of one tool agent, not the whole run; a retry of a run that failed half way restarts the graph from the start of the question (the conversation may then hold the question twice); the expiry is only recorded in `runs`, the paused checkpoint stays in PostgreSQL (so the CLI `--pending` still lists it); an SSE client may see the current `RUNNING` status twice right after connecting; one worker with concurrency 1 because the CPU-only model is the bottleneck, so runs queue; the first run after the model was unloaded is slow while Ollama loads it (minutes when RAM is short); the API has no authentication.
 
 To change the model, edit `config/agents.yaml` (one model per agent), pull the new model with `ollama pull`, and run again. No rebuild is needed.

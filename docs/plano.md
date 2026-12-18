@@ -234,13 +234,15 @@ API FastAPI com `POST /runs` e `GET /runs/{id}`; o job roda no worker Celery; a 
 
 **Pronto quando:** `POST /runs` retorna imediatamente com o id, a run avança por `QUEUED`, `RUNNING` e `DONE` (consultável por `GET`), e uma run pausada é retomada por `POST /runs/{id}/resume` sem prender nenhum worker enquanto espera.
 
-**Como ficou (nota de implementação):** `POST /runs` grava a run (tabela `runs` no PostgreSQL, com o mesmo id do `thread_id`) como `QUEUED` e enfileira a task `start_run`; o worker marca `RUNNING`, executa o grafo com `stream` (o campo `step` guarda o último nó concluído) e termina em `DONE`, `WAITING_HUMAN` (a task acaba, o worker fica livre) ou `FAILED`. `POST /runs/{id}/resume` (`approve` ou `reject`, com `note` opcional) troca `WAITING_HUMAN` por `QUEUED` numa única atualização atômica (segunda chamada dá 409) e enfileira `resume_run`, que usa `Command(resume=...)`. Worker com concorrência 1. Sem retentativas, limite de passos nem `EXPIRED` (estágio 7). A CLI continua funcionando, mas não cria linhas em `runs`.
+**Como ficou (nota de implementação):** `POST /runs` grava a run (tabela `runs` no PostgreSQL, com o mesmo id do `thread_id`) como `QUEUED` e enfileira a task `start_run`; o worker marca `RUNNING`, executa o grafo com `stream` (o campo `step` guarda o último nó concluído) e termina em `DONE`, `WAITING_HUMAN` (a task acaba, o worker fica livre) ou `FAILED`. `POST /runs/{id}/resume` (`approve` ou `reject`, com `note` opcional) troca `WAITING_HUMAN` por `QUEUED` numa única atualização atômica (segunda chamada dá 409) e enfileira `resume_run`, que usa `Command(resume=...)`. Worker com concorrência 1. A CLI continua funcionando, mas não cria linhas em `runs`.
 
 ### Estágio 7: progresso em tempo real e robustez
 
 Eventos de progresso (agente atual, ferramenta chamada, estado) publicados no Redis e expostos por SSE; limite de passos, *timeouts*, retentativas do job e prazo de expiração do escalonamento.
 
 **Pronto quando:** `curl` em `/runs/{id}/events` mostra os passos chegando em tempo real; um modelo que entra em loop é interrompido pelo limite de passos e escalado; uma run sem resposta humana vira `EXPIRED`.
+
+**Como ficou (nota de implementação):** o *task* Celery publica eventos (`status`, `agent`, `tool`, com horário) num *stream* do Redis por run; `GET /runs/{id}/events` (SSE) manda primeiro o estado atual e depois os eventos novos, e encerra em `DONE`, `FAILED`, `EXPIRED` ou `WAITING_HUMAN`. O limite de passos (`MAX_STEPS`, padrão 5 chamadas ao modelo por agente com ferramentas) leva a um nó `limit` com `interrupt()`: a run vira `WAITING_HUMAN` em vez de falhar. *Timeout* de chamada ao modelo (`MODEL_TIMEOUT_SECONDS`). Erros transitórios (Ollama inacessível, *timeout*, conexão com o banco) voltam a run para `QUEUED` e o Celery tenta de novo até 3 vezes com espera crescente; erros de lógica vão direto para `FAILED`. Ao pausar, a run recebe um prazo (`ESCALATION_TTL_SECONDS`, padrão 3600); a API varre a cada segundo e marca `EXPIRED` (decisão `expired`, a ação não é executada), e `resume` passa a dar 409.
 
 ### Estágio 8: frontend, parte 1 (iniciar e acompanhar)
 

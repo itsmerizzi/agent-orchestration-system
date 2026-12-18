@@ -78,6 +78,7 @@ services:
     environment:
       DATABASE_URL: postgresql://triage:triage@postgres:5432/triage
       CELERY_BROKER_URL: redis://redis:6379/0
+      ESCALATION_TTL_SECONDS: ${ESCALATION_TTL_SECONDS:-3600}
     depends_on:
       postgres:
         condition: service_healthy
@@ -95,6 +96,9 @@ services:
       AGENTS_CONFIG: /app/config/agents.yaml
       DATABASE_URL: postgresql://triage:triage@postgres:5432/triage
       CELERY_BROKER_URL: redis://redis:6379/0
+      ESCALATION_TTL_SECONDS: ${ESCALATION_TTL_SECONDS:-3600}
+      MAX_STEPS: ${MAX_STEPS:-5}
+      MODEL_TIMEOUT_SECONDS: ${MODEL_TIMEOUT_SECONDS:-300}
     volumes:
       - ./config:/app/config:ro
       - ./data/runbooks:/app/data/runbooks:ro
@@ -115,10 +119,13 @@ services:
       # server only; the tests create and drop their own database
       ADMIN_DATABASE_URL: postgresql://triage:triage@postgres:5432/postgres
       SEED_SQL: /app/data/seed.sql
+      CELERY_BROKER_URL: redis://redis:6379/15
     volumes:
       - ./data:/app/data:ro
     depends_on:
       postgres:
+        condition: service_healthy
+      redis:
         condition: service_healthy
 
 volumes:
