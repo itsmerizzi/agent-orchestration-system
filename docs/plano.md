@@ -130,7 +130,7 @@ Além disso, o supervisor pode pedir escalonamento por conta própria (por exemp
 
 ### Como funciona
 
-1. O nó de escalonamento chama `interrupt()` com um *payload*: resumo do incidente, motivo, ação proposta e opções (aprovar, rejeitar, editar).
+1. O nó de escalonamento chama `interrupt()` com um *payload*: resumo do incidente, motivo, ação proposta e opções (aprovar ou rejeitar; editar a ação foi descartado).
 2. O checkpoint fica no PostgreSQL; a run vira `WAITING_HUMAN`; o worker é liberado.
 3. A UI lista os escalonamentos pendentes. O humano escolhe uma opção e, se quiser, escreve uma observação.
 4. A API grava a decisão e enfileira o job de retomada.
@@ -252,9 +252,11 @@ React + TypeScript (Vite, Tailwind, em container): formulário de novo alerta, l
 
 ### Estágio 9: frontend, parte 2 (escalonamento)
 
-Fila de escalonamentos pendentes, tela de decisão (aprovar, rejeitar, editar com observação) e atualização imediata da run.
+Fila de escalonamentos pendentes, tela de decisão (aprovar ou rejeitar, cada um com observação opcional; a opção "editar a ação proposta" foi retirada por decisão do dono) e atualização imediata da run.
 
 **Pronto quando:** o fluxo completo funciona só pelo navegador: alerta em serviço crítico, run pausada, humano decide na UI, run retoma e termina; a decisão fica registrada no histórico.
+
+**Como ficou (nota de implementação):** a home ganhou a fila "Waiting for a human" (`GET /runs?status=WAITING_HUMAN`, com serviço, ação proposta, motivo, resumo e contagem regressiva até `expires_at`, agora presente na resposta da run pausada). Na página da run há os botões Aprovar e Rejeitar com campo de observação, que chamam `POST /runs/{id}/resume`; depois da decisão a página reconecta ao SSE e mostra `QUEUED`, `RUNNING` e `DONE` com o relatório final. Um 409 (já decidida ou expirada) mostra uma mensagem clara e recarrega a run; `EXPIRED` aparece como run fechada. A decisão (status, observação e `decided_at`) fica em `runs.decision`, vira o evento `decision` na linha do tempo e aparece na página da run. Não há autenticação, então a decisão não registra *quem* decidiu. O limite do estágio 8 foi corrigido: o SSE agora reenvia o histórico inteiro da run (todas as pausas e retomadas) a partir do início do *stream* do Redis e manda o evento `end` quando termina, então abrir uma run já concluída mostra a linha do tempo (o *stream* expira no Redis 24 h depois do último evento). `runs.create` agora também publica o evento `QUEUED`.
 
 ### Estágio 10: qualidade e avaliação
 

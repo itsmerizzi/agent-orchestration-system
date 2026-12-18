@@ -53,11 +53,14 @@ def setup() -> None:
 def create(run_id: str, question: str) -> None:
     with _connect() as conn:
         conn.execute("INSERT INTO runs (id, question, status) VALUES (%s, %s, 'QUEUED')", (run_id, question))
+    events.publish(run_id, "status", status="QUEUED")  # first line of the run's history
 
 
-def list_recent(limit: int = 50) -> list[dict]:
+def list_recent(limit: int = 50, status: str | None = None) -> list[dict]:
     with _connect() as conn:
-        return conn.execute("SELECT * FROM runs ORDER BY created_at DESC LIMIT %s", (limit,)).fetchall()
+        return conn.execute(
+            "SELECT * FROM runs WHERE (%s::text IS NULL OR status = %s) ORDER BY created_at DESC LIMIT %s", (status, status, limit)
+        ).fetchall()
 
 
 def get(run_id: str) -> dict | None:
@@ -82,13 +85,14 @@ def claim_resume(run_id: str, decision: dict) -> bool:
             (Jsonb(decision), run_id),
         ).fetchone()
     if row:
+        events.publish(run_id, "decision", **decision)  # the decision stays in the run's history
         events.publish(run_id, "status", status="QUEUED")
     return row is not None
 
 
 def expire_due() -> None:
     """WAITING_HUMAN runs past their deadline become EXPIRED; the safe default is that the action is not taken."""
-    decision = {"status": "expired", "note": "no human answered in time; action not taken"}
+    decision = {"status": "expired", "note": "no human answered in time; action not taken", "decided_at": datetime.now(timezone.utc).isoformat()}
     with _connect() as conn:
         rows = conn.execute(
             "UPDATE runs SET status = 'EXPIRED', decision = %s::jsonb, updated_at = now() "

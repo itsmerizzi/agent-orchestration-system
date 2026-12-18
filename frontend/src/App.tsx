@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { NewRunForm } from "./NewRunForm";
+import { PendingList } from "./PendingList";
 import { RunDetail } from "./RunDetail";
 import { RunList } from "./RunList";
 
@@ -24,6 +25,7 @@ export default function App() {
       ) : (
         <>
           <NewRunForm onCreated={(id) => (location.hash = `#/runs/${id}`)} />
+          <PendingList />
           <RunList />
         </>
       )}
