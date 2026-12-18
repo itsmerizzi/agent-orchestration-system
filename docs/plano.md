@@ -264,6 +264,8 @@ Testes automatizados com LLM falso (fluxo do grafo, regras de escalonamento, pau
 
 **Pronto quando:** `docker compose run tests` passa sem precisar do Ollama, e um comando de avaliação imprime a taxa de acerto de delegação e de escalonamento com o modelo real.
 
+**Como ficou (nota de implementação):** os testes com LLM falso já cobriam o fluxo, as regras e a pausa/retomada; foram acrescentados só os buracos (resposta desconhecida do supervisor cai no worker, serviço desconhecido ou ação sem serviço não escalam, a pausa sobrevive a uma nova conexão e some do `--pending` depois da retomada, uma segunda decisão não altera o relatório). Os casos de avaliação ficam em `data/eval_cases.yaml` (11 casos: agente esperado e se deve escalar); `docker compose run --rm eval` roda cada caso numa thread própria (`eval-<caso>-<sufixo>`), sem API nem UI e sem a memória de incidentes (para não depender de execuções anteriores), apaga os *checkpoints* da thread ao final (nada fica pausado no `--pending`) e imprime a tabela por caso, a taxa de acerto de delegação e de escalonamento e o tempo total. Logs estruturados: `app/logs.py` (biblioteca padrão) escreve uma linha JSON por evento com `run_id` (id da thread), `event`, `node` e `duration_ms`, na CLI, no worker (Celery) e na API. O resultado da avaliação mais recente está no README.
+
 ### Estágio 11: acabamento para o portfólio
 
 README com diagrama, passo a passo de execução, GIF ou capturas do demo, ADRs principais (por que supervisor explícito, por que pausar em vez de bloquear worker, por que modelo configurável) e teste de troca de modelo (segundo modelo do Ollama; opcional: Claude ou OpenAI por configuração).

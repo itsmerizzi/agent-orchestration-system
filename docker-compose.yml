@@ -62,6 +62,26 @@ services:
       chroma:
         condition: service_healthy
 
+  eval:
+    build: ./backend
+    entrypoint: ["python", "-m", "app.evaluate"]
+    environment:
+      CHROMA_HOST: chroma
+      ANONYMIZED_TELEMETRY: "FALSE"
+      OLLAMA_BASE_URL: http://ollama:11434
+      AGENTS_CONFIG: /app/config/agents.yaml
+      DATABASE_URL: postgresql://triage:triage@postgres:5432/triage
+    volumes:
+      - ./config:/app/config:ro
+      - ./data:/app/data:ro
+    depends_on:
+      ollama:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      chroma:
+        condition: service_healthy
+
   redis:
     image: redis:7.4.12-alpine
     healthcheck:
