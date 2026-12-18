@@ -6,6 +6,7 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, Tool
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
+from langgraph.config import get_stream_writer
 from langgraph.types import interrupt
 
 from app.memory import search_runbooks
@@ -18,7 +19,7 @@ AGENTS = {
     "runbooks": "answers how-to, procedure and \"how do I fix/handle X\" questions from the stored runbooks (no alert id needed)",
     "worker": "answers general DevOps questions",
 }
-MAX_TOOL_STEPS = 5
+MAX_TOOL_STEPS = 5  # default step limit: model calls of one tool agent before a human is asked
 
 SUPERVISOR_PROMPT = (
     "You are the supervisor of an incident triage team (DevOps). Available agents:\n"
@@ -60,6 +61,7 @@ class State(TypedDict, total=False):
     action: dict  # proposed action: {"action": ..., "service": ...}
     decision: dict  # {"status": "approved" | "rejected" | "not_required", "note": ...}
     recalled: list  # similar past incidents from long-term memory, shown to the supervisor
+    limit_hit: bool  # a tool agent hit the step limit; the run goes to a human instead of continuing
 
 
 def _transcript(messages) -> str:
@@ -67,7 +69,7 @@ def _transcript(messages) -> str:
     return "\n".join(f"{'User' if m.type == 'human' else 'Assistant'}: {m.content}" for m in turns)
 
 
-def build_graph(supervisor_llm, worker_llm, logs_llm, checkpointer=None, runbooks_llm=None, memory=None):
+def build_graph(supervisor_llm, worker_llm, logs_llm, checkpointer=None, runbooks_llm=None, memory=None, max_steps=MAX_TOOL_STEPS):
     """`memory` is the app.memory module (or a stand-in); without it the graph has no long-term memory."""
 
     def supervisor(state: State) -> State:
@@ -90,6 +92,7 @@ def build_graph(supervisor_llm, worker_llm, logs_llm, checkpointer=None, runbook
             "next": next((a for a in AGENTS if a in reply), "worker"),
             "messages": [HumanMessage(state["question"])],
             "recalled": recalled,
+            "limit_hit": False,
         }
 
     def worker(state: State) -> State:
@@ -102,7 +105,7 @@ def build_graph(supervisor_llm, worker_llm, logs_llm, checkpointer=None, runbook
             # the tool calls and results stay in the thread, so follow-up questions can use the data
             messages = [SystemMessage(prompt), *state["messages"]]
             start = len(messages)
-            for _ in range(MAX_TOOL_STEPS):
+            for _ in range(max_steps):
                 reply = llm.invoke(messages)
                 messages.append(reply)
                 if not reply.tool_calls:
@@ -110,11 +113,12 @@ def build_graph(supervisor_llm, worker_llm, logs_llm, checkpointer=None, runbook
                     return {"answer": answer, "messages": [*messages[start:-1], AIMessage(answer)]}
                 for call in reply.tool_calls:
                     log.info("tool call: %s(%s)", call["name"], call["args"])
+                    get_stream_writer()({"name": call["name"], "args": call["args"]})
                     result = tools[call["name"]].invoke(call["args"]) if call["name"] in tools else "unknown tool"
                     log.info("tool result: %s", result)
                     messages.append(ToolMessage(result, tool_call_id=call["id"]))
-            answer = "Stopped: too many tool calls without a final answer."
-            return {"answer": answer, "messages": [*messages[start:], AIMessage(answer)]}
+            answer = f"Stopped: step limit ({max_steps} model calls) reached without a final answer."
+            return {"answer": answer, "messages": [*messages[start:], AIMessage(answer)], "limit_hit": True}
 
         return node
 
@@ -143,6 +147,21 @@ def build_graph(supervisor_llm, worker_llm, logs_llm, checkpointer=None, runbook
             )
             return {"decision": decision}
         return {"decision": {"status": "not_required", "note": ""}}
+
+    def limit(state: State) -> State:
+        # a looping agent is never trusted to continue on its own: a human sees the partial result
+        decision = interrupt(
+            {
+                "reason": f"step limit reached ({max_steps} model calls) without a final answer",
+                "action": None,
+                "summary": state["answer"],
+                "options": ["approve", "reject"],
+            }
+        )
+        line = f"Step limit reached; human decision: {decision['status']}."
+        if decision.get("note"):
+            line += f" Note: {decision['note']}"
+        return {"answer": f"{state['answer']}\n\n{line}", "decision": decision, "messages": [AIMessage(line)]}
 
     def report(state: State, config: RunnableConfig) -> State:
         action, decision = state["action"], state["decision"]
@@ -173,9 +192,11 @@ def build_graph(supervisor_llm, worker_llm, logs_llm, checkpointer=None, runbook
     g.add_node("report", report)
     g.add_edge(START, "supervisor")
     g.add_conditional_edges("supervisor", lambda s: s["next"], {a: a for a in AGENTS})
+    g.add_node("limit", limit)
     g.add_edge("worker", END)
-    g.add_edge("runbooks", END)
-    g.add_edge("logs", "propose")
+    g.add_conditional_edges("runbooks", lambda s: "limit" if s["limit_hit"] else "end", {"limit": "limit", "end": END})
+    g.add_conditional_edges("logs", lambda s: "limit" if s["limit_hit"] else "propose", {"limit": "limit", "propose": "propose"})
+    g.add_edge("limit", END)
     g.add_conditional_edges("propose", lambda s: "end" if s["action"]["action"] == "none" or not s["action"]["service"] else "escalate", {"end": END, "escalate": "escalate"})
     g.add_edge("escalate", "report")
     g.add_edge("report", END)

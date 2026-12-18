@@ -17,11 +17,23 @@ def _index_runbooks(**_):
     logging.info("indexed %d runbooks", memory.index_runbooks())  # idempotent upsert
 
 
-@celery.task
-def start_run(run_id: str) -> None:
-    runs.execute(run_id)
+def _execute(task, run_id: str, resume: bool) -> None:
+    try:
+        runs.execute(run_id, resume)
+    except runs.TRANSIENT as e:  # e.g. Ollama not reachable: back to QUEUED and try again later
+        error = f"{type(e).__name__}: {e}"
+        if task.request.retries >= task.max_retries:
+            runs.update(run_id, status="FAILED", error=f"gave up after {task.request.retries} retries: {error}")
+            return
+        runs.update(run_id, status="QUEUED", error=f"retrying after transient error: {error}")
+        raise task.retry(exc=e, countdown=5 * 2**task.request.retries)
 
 
-@celery.task
-def resume_run(run_id: str) -> None:
-    runs.execute(run_id, resume=True)
+@celery.task(bind=True, max_retries=3)
+def start_run(self, run_id: str) -> None:
+    _execute(self, run_id, resume=False)
+
+
+@celery.task(bind=True, max_retries=3)
+def resume_run(self, run_id: str) -> None:
+    _execute(self, run_id, resume=True)

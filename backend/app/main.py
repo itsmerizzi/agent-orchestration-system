@@ -18,6 +18,7 @@ def make_llm(model: str) -> ChatOllama:
         model=model,
         base_url=os.environ.get("OLLAMA_BASE_URL", "http://ollama:11434"),
         reasoning=False,
+        client_kwargs={"timeout": float(os.environ.get("MODEL_TIMEOUT_SECONDS", 300))},  # a hung model call fails (and is retried) instead of blocking the worker
     )
 
 
