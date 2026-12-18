@@ -24,13 +24,7 @@ def publish(run_id: str, type: str, **data) -> None:
     r.expire(_key(run_id), 86400)
 
 
-def last_id(run_id: str) -> str:
-    """Id to read after, so a reader only sees events published from now on."""
-    latest = _redis().xrevrange(_key(run_id), count=1)
-    return latest[0][0] if latest else "0"
-
-
-def read(run_id: str, after: str, block_ms: int) -> list[tuple[str, dict]]:
-    """Blocks up to block_ms for events after the given id; [] when none arrived."""
+def read(run_id: str, after: str, block_ms: int | None) -> list[tuple[str, dict]]:
+    """Blocks up to block_ms for events after the given id; [] when none arrived. None: return what exists now."""
     got = _redis().xread({_key(run_id): after}, block=block_ms)
     return [(i, json.loads(f["data"])) for _, entries in got for i, f in entries]

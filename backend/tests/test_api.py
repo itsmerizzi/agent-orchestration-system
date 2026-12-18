@@ -66,7 +66,8 @@ def test_pause_shows_escalation_and_resume_finishes(client):
     r = client.post(f"/runs/{rid}/resume", json={"decision": "approve", "note": "off-peak"})
     assert r.status_code == 202
     run = client.get(f"/runs/{rid}").json()
-    assert run["status"] == "DONE" and run["decision"] == {"status": "approved", "note": "off-peak"}
+    assert run["status"] == "DONE" and run["decision"]["status"] == "approved" and run["decision"]["note"] == "off-peak"
+    assert run["decision"]["decided_at"]
     assert "Human decision: approved" in run["answer"] and "off-peak" in run["answer"]
 
 

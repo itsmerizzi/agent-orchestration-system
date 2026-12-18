@@ -9,6 +9,9 @@ function Item({ event }: { event: RunEvent }) {
   if (event.type === "agent") {
     return <span>Agent started: <b>{event.name}</b></span>;
   }
+  if (event.type === "decision") {
+    return <span>Human decision: <b>{event.status}</b>{event.note && <> &mdash; &ldquo;{event.note}&rdquo;</>}</span>;
+  }
   return (
     <span>
       Tool called: <b>{event.name}</b>

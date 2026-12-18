@@ -19,7 +19,7 @@ def use_models(monkeypatch, logs):
 
 
 def parse(body: str) -> list[dict]:
-    return [json.loads(line[6:]) for line in body.splitlines() if line.startswith("data: ")]
+    return [e for e in (json.loads(line[6:]) for line in body.splitlines() if line.startswith("data: ")) if "type" in e]  # drops the end marker
 
 
 def test_events_are_published_in_order(client, monkeypatch):
@@ -28,6 +28,7 @@ def test_events_are_published_in_order(client, monkeypatch):
     got = [e for _, e in events.read(rid, "0", 100)]
     summary = [(e["type"], e.get("status") or e.get("name")) for e in got]
     assert summary == [
+        ("status", "QUEUED"),
         ("status", "RUNNING"),
         ("agent", "supervisor"),
         ("agent", "logs"),
@@ -35,7 +36,7 @@ def test_events_are_published_in_order(client, monkeypatch):
         ("agent", "propose"),
         ("status", "DONE"),
     ]
-    assert got[3]["args"] == {"alert_id": 123} and all("ts" in e for e in got)
+    assert got[4]["args"] == {"alert_id": 123} and all("ts" in e for e in got)
 
 
 def test_sse_streams_live_events_and_ends_on_final_state(client):
@@ -56,13 +57,29 @@ def test_sse_streams_live_events_and_ends_on_final_state(client):
     assert r.headers["content-type"].startswith("text/event-stream")
     seen = [(e["type"], e.get("status") or e.get("name")) for e in parse(r.text)]
     assert seen == [("status", "QUEUED"), ("status", "RUNNING"), ("agent", "supervisor"), ("tool", "get_alert"), ("status", "DONE")]
+    assert r.text.endswith("event: end\ndata: {}\n\n")
 
 
-def test_late_client_gets_current_status_and_the_stream_ends(client, monkeypatch):
-    use_models(monkeypatch, fake("Pool exhausted.", "none"))
+def test_finished_run_replays_its_whole_history_and_the_stream_ends(client, monkeypatch):
+    use_models(monkeypatch, fake(CALL, "Pool exhausted.", "none"))
     rid = client.post("/runs", json=CHECKOUT).json()["id"]  # already DONE
-    assert [(e["type"], e["status"]) for e in parse(client.get(f"/runs/{rid}/events").text)] == [("status", "DONE")]
+    seen = [(e["type"], e.get("status") or e.get("name")) for e in parse(client.get(f"/runs/{rid}/events").text)]
+    assert seen[0] == ("status", "QUEUED") and ("tool", "get_alert") in seen and seen[-1] == ("status", "DONE")
     assert client.get(f"/runs/{uuid.uuid4()}/events").status_code == 404
+
+
+def test_history_keeps_the_pause_and_the_decision_after_the_resume(client):
+    client.replies["proposal"] = "restart checkout-api"
+    rid = client.post("/runs", json=CHECKOUT).json()["id"]
+    pending = client.get("/runs", params={"status": "WAITING_HUMAN"}).json()
+    assert [r["id"] for r in pending] == [rid] and pending[0]["expires_at"]
+    client.post(f"/runs/{rid}/resume", json={"decision": "approve", "note": "off-peak"})
+    assert [r["id"] for r in client.get("/runs", params={"status": "WAITING_HUMAN"}).json()] == []
+    got = parse(client.get(f"/runs/{rid}/events").text)
+    statuses = [e["status"] for e in got if e["type"] == "status"]
+    assert statuses == ["QUEUED", "RUNNING", "WAITING_HUMAN", "QUEUED", "RUNNING", "DONE"]
+    decision = next(e for e in got if e["type"] == "decision")
+    assert (decision["status"], decision["note"]) == ("approved", "off-peak") and decision["decided_at"]
 
 
 def test_looping_model_hits_the_step_limit_and_escalates(client, monkeypatch):
