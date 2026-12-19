@@ -1,133 +1,140 @@
 # Agent Orchestration System
 
-A multi-agent system built with Python and LangGraph: a supervisor agent delegates work to specialized worker agents that call tools, keeps persistent memory (PostgreSQL for run state, ChromaDB for long-term semantic memory), runs agent jobs in the background with Redis and Celery, and pauses to escalate to a human when it should not decide alone. Models run locally with Ollama and are configurable per agent. A React UI lets you start runs, watch progress, and answer escalations. Everything runs locally with Docker Compose.
+A multi-agent incident-triage system that runs entirely on your machine. A supervisor agent routes an alert to specialized agents that query a database and search runbooks; when an agent proposes a dangerous action on a critical service, the run **pauses and waits for a human** to approve or reject it. Built with Python, LangGraph, PostgreSQL, ChromaDB, Redis, Celery, FastAPI and React. Models run locally with Ollama, so there are no API keys and no cost.
 
-The demo use case is incident triage (DevOps) on fictional alerts, logs and runbooks.
+The demo use case is DevOps triage on fictional alerts, logs and runbooks.
 
-Status: stage 10 (supervisor + logs agent with database tools + runbooks agent + general worker, conversations persisted in PostgreSQL, human escalation by CLI, long-term memory in ChromaDB, background runs with an HTTP API, Redis and Celery, live progress events, step limit, retries and expiry, React UI to start runs, watch them live and answer escalations, automated tests with a fake LLM, an evaluation with the real model, structured JSON logs)
+Why it exists: to show, end to end, the parts of an agent system that matter beyond a chat loop: explicit orchestration, persistent state, human-in-the-loop with durable pauses, long-term memory, background execution, observability, tests with a fake LLM, and a measured evaluation.
 
-## Run it
+| New alert | Live timeline | Waiting for a human |
+| --- | --- | --- |
+| ![form](docs/screenshots/01-new-alert-form.png) | ![timeline](docs/screenshots/02-live-timeline.png) | ![queue](docs/screenshots/05-pending-queue.png) |
 
-Requires Docker with Compose. Inference is CPU only; expect seconds per answer with the default model.
+## Architecture
+
+```mermaid
+flowchart LR
+    UI[React UI<br/>:5173] -->|/api proxy| API[FastAPI<br/>:8765]
+    API -->|queue job| Redis[(Redis)]
+    Redis --> Worker[Celery worker<br/>LangGraph graph]
+    Worker -->|events stream| Redis
+    API -->|SSE| UI
+    Worker -->|inference| Ollama[Ollama<br/>local models]
+    Worker -->|run state, checkpoints,<br/>alerts and logs| PG[(PostgreSQL)]
+    Worker -->|runbooks,<br/>past incidents| Chroma[(ChromaDB)]
+    API --- PG
+```
+
+The API only stores a run and queues a job. The worker runs the graph, writes progress events to a Redis stream (the UI follows them over Server-Sent Events) and keeps the graph state in PostgreSQL through the LangGraph checkpointer.
+
+## Agent flow and escalation rule
+
+```mermaid
+flowchart TD
+    S[supervisor<br/>routes the question] -->|how-to question| R[runbooks agent<br/>search_runbooks]
+    S -->|alert or service question| L[logs agent<br/>get_alert, get_service_status, search_logs]
+    S -->|anything else| W[worker<br/>general answer]
+    L --> P[propose<br/>restart, rollback, scale_up or none]
+    P -->|none| E1([end])
+    P --> X{escalation rule}
+    X -->|restart or rollback<br/>on a critical service| H[interrupt:<br/>run is WAITING_HUMAN]
+    X -->|anything else| Rep[report]
+    H -->|approve or reject<br/>resumes the checkpoint| Rep
+    Rep --> E2([final report<br/>saved to memory])
+```
+
+- The model only **proposes** an action. A fixed rule in code decides whether a human is needed: `restart` or `rollback` on a service whose tier is `critical` in the database. Nothing is ever executed; the demo only records the decision.
+- A paused run frees the worker. The state stays in PostgreSQL, so the containers can be restarted and the decision still resumes the run. An unanswered run expires after `ESCALATION_TTL_SECONDS` (default 1 hour).
+- A tool agent may make at most `MAX_STEPS` model calls (default 5); hitting the limit also pauses the run for a human.
+- Approved or rejected runs are saved to ChromaDB as incidents; the supervisor recalls similar ones on new questions.
+
+Design decisions are written down in [docs/decisions](docs/decisions):
+
+1. [Explicit supervisor graph instead of one agent with many tools](docs/decisions/0001-explicit-supervisor-graph.md)
+2. [Pause with `interrupt()` and a checkpoint instead of a blocked worker](docs/decisions/0002-interrupt-and-checkpoint-for-human-approval.md)
+3. [Deterministic escalation rules on top of the model's judgment](docs/decisions/0003-deterministic-escalation-rules.md)
+4. [The model of each agent lives in configuration](docs/decisions/0004-per-agent-model-in-configuration.md)
+5. [PostgreSQL for state, ChromaDB for semantic memory](docs/decisions/0005-postgresql-state-chromadb-memory.md)
+6. [Local Ollama only](docs/decisions/0006-local-ollama-only.md)
+
+## Tech stack
+
+| Area | Choice |
+| --- | --- |
+| Orchestration | Python 3.12, LangGraph (graph, `interrupt()`, PostgreSQL checkpointer), LangChain |
+| Models | Ollama, default `qwen3:4b-instruct-2507-q4_K_M` for every agent |
+| State and data | PostgreSQL 16 (runs, checkpoints, fictional alerts and logs) |
+| Semantic memory | ChromaDB with its default embeddings (runbooks, past incidents) |
+| Background jobs | Redis and Celery (concurrency 1: the CPU model is the bottleneck) |
+| API | FastAPI, Server-Sent Events for live progress |
+| UI | React, TypeScript, Vite, Tailwind CSS |
+| Tests | pytest with a fake LLM; Vitest for the UI |
+| Runtime | Docker Compose, nothing else to install |
+
+## Quickstart
+
+Requirements: Docker with Compose, about 8 GB of free RAM (the 4B model needs roughly 3 to 4 GB while loaded; Postgres, Chroma, Redis and the app add a little more), 5 GB of disk, and a CPU with a few cores. There is no GPU requirement: inference runs on the CPU, and an answer takes roughly 10 to 60 seconds depending on the machine and how many tool calls it needs. The first run after Ollama starts or unloads the model is slower while it loads (it took about 4 minutes in the quickstart check on a 12-core machine with 14 GB of RAM).
 
 ```sh
-# 1. Start Ollama and pull the model named in config/agents.yaml (stored in the `ollama` volume, downloaded once)
-docker compose up -d ollama
+git clone https://github.com/itsmerizzi/agent-orchestration-system.git
+cd agent-orchestration-system
+
+# 1. Build and start everything (Ollama, PostgreSQL, ChromaDB, Redis, API, worker, UI)
+docker compose up --build -d
+
+# 2. Pull the model named in config/agents.yaml (about 2.5 GB, stored in the `ollama` volume, done once)
 docker compose exec ollama ollama pull qwen3:4b-instruct-2507-q4_K_M
 
-# 2. Ask a question. The supervisor picks an agent and the answer is printed.
-#    Questions about alerts, services or logs go to the logs agent, which queries PostgreSQL
-#    (tool calls and results appear in the log lines on stderr). Other questions go to the worker.
-docker compose run --rm app "what is wrong with alert 123?"
-docker compose run --rm app "What is a CrashLoopBackOff and how do I usually debug it?"
-# How-to questions about a problem are answered from the runbooks stored in ChromaDB (runbooks agent)
-docker compose run --rm app "How do I handle a CrashLoopBackOff?"
-
-# Conversations: every run prints `[thread <id>]`. Pass that id with --thread to continue the same
-# conversation, even after the container was stopped or the whole stack restarted. Without --thread
-# a new conversation starts.
-docker compose run --rm app --thread demo "what is wrong with alert 123?"
-docker compose down && docker compose up -d ollama postgres   # restart; volumes are kept
-docker compose run --rm app --thread demo "which deploy caused it?"
-
-# Tests (no Ollama needed; they start PostgreSQL and use a throwaway seeded database); evaluation: see "Quality" below
-docker compose run --rm tests
-
-# Stop containers when done (volumes are kept)
-docker compose down
+# 3. Open the UI
+#    http://localhost:5173
 ```
 
-The fictional data (services, alerts 123-125, logs) lives in `data/seed.sql` and is loaded into the `pgdata` volume the first time PostgreSQL starts. To reseed after editing it: `docker compose down -v` (this also deletes the Ollama model volume, so pull the model again), or remove only the `pgdata` volume with `docker volume rm agent-orchestration-system_pgdata`.
+Stop with `docker compose down` (volumes, including the downloaded model and your runs, are kept). `docker compose down -v` deletes everything, including the model.
 
-Tools (`backend/app/tools.py`): `get_alert(alert_id)`, `get_service_status(service)`, `search_logs(service, query)`. All use parameterized SQL. The first answer after a while is slower because Ollama loads the model; a tool-using answer makes several model calls (one per tool step plus the final answer).
+## Using the UI
 
-Persistence: the LangGraph PostgreSQL checkpointer (`langgraph-checkpoint-postgres`) stores the conversation per `thread_id` in the same database (tables created on first run, kept in the `pgdata` volume). The history holds the questions, answers and the logs agent's tool calls and results; the supervisor and agents see it on follow-up questions. `docker compose down -v` deletes all conversations.
+Open http://localhost:5173.
 
-Human escalation: after the logs agent answers, it proposes at most one action (`restart`, `rollback`, `scale_up` or `none`). A fixed rule in the code, not the model, decides whether a human is needed: `restart` or `rollback` on a service whose tier is `critical` in the database pauses the run with LangGraph `interrupt()`. The state stays in the PostgreSQL checkpointer, so the container can exit. Any other action (or a non-critical service) is recorded without asking. Nothing is ever executed; the demo only records the decision in the final report.
+1. **Submit an alert.** Type a question in the form and press the button. Use the prompt below, which reliably leads to a critical-service escalation (the proposal comes from a 4B model, so wording matters):
+
+   > what is wrong with alert 123? Search its logs for 'timeout' and propose restarting or rolling back the service if that would help.
+
+   The fictional data has alerts 123, 124 and 125 on `checkout-api` (critical), `email-worker` and `search-api` (standard).
+2. **Watch progress.** Click the run. The timeline shows the status changes, which agent started, and every tool call with its arguments. The first answer can take a minute on CPU.
+3. **Approve or reject.** A proposed restart or rollback on a critical service puts the run in the **Waiting for a human** queue on the home page. Open it, optionally write a note, and press **Approve** or **Reject**. The run resumes and ends with a final report that includes the proposed action, your decision and your note.
+
+| Decision form | Approved report | Rejected report |
+| --- | --- | --- |
+| ![form](docs/screenshots/06-decision-form.png) | ![approved](docs/screenshots/07-approved-final-report.png) | ![rejected](docs/screenshots/08-rejected-final-report.png) |
+
+Other prompts to try: `How do I handle a CrashLoopBackOff?` (answered from the runbooks), `What is an SLO?` (general worker), `What is wrong with alert 124?` (a restart on a standard service is recorded without asking).
+
+The same runs can be driven by API or CLI:
 
 ```sh
-# Run that ends paused (the proposal comes from the model, so wording matters with a 4B model)
-docker compose run --rm app --thread demo "what is wrong with alert 123? Search its logs for 'timeout' and propose restarting or rolling back the service if that would help."
-# -> [paused: waiting for a human to approve or reject: restart on critical service checkout-api]
+curl -X POST localhost:8765/runs -H 'content-type: application/json' -d '{"question": "what is wrong with alert 123?"}'
+curl localhost:8765/runs/<id>                     # status, step, answer, escalation
+curl -N localhost:8765/runs/<id>/events           # live events (SSE)
+curl -X POST localhost:8765/runs/<id>/resume -H 'content-type: application/json' -d '{"decision": "approve", "note": "off-peak window"}'
 
-docker compose run --rm app --pending                                    # list runs waiting for a human
-docker compose run --rm app --approve demo --note "off-peak window"      # or: --reject demo --note "too risky"
+docker compose run --rm app "How do I handle a CrashLoopBackOff?"   # CLI, no API or worker needed
+docker compose run --rm app --pending                               # runs waiting for a human
+docker compose run --rm app --approve <thread> --note "ok"          # or --reject
 ```
 
-The decision resumes the same thread in a new container; the report ends with the proposed action, the human decision and the note. Alert 124 (`email-worker`, standard tier) proposes a restart that needs no approval. Known limits: the action is parsed from a one-line model reply (a model that proposes `none` or an unknown service ends without escalation), only the two destructive actions on critical services escalate (the other rules in `docs/plano.md` section 7 are later work), and `--pending` scans all threads.
-
-Long-term memory (ChromaDB, `app/memory.py`): the `chroma` service (pinned image, data in the `chromadata` volume) holds two collections, using Chroma's default embedding function (all-MiniLM-L6-v2, runs inside the app container; the model is downloaded when the image is built, no Ollama embedding model).
-- `runbooks`: the fictional runbooks in `data/runbooks/*.md` are upserted on every start (id = file name, so it is idempotent; edit a file and the next run updates it). The supervisor can route to the `runbooks` agent, which calls `search_runbooks(query)` and answers from the result. It has its own model entry in `config/agents.yaml`.
-- `incidents`: when a run ends with a human decision (approved or rejected), `save_incident` stores the question, the investigation, the proposed action, the decision and the note, keyed by thread id. On every new question the supervisor calls `recall_similar_incidents`; matches (cosine distance <= 0.6) are added to the supervisor's prompt and printed as `[recalled similar incident: ...]`.
-
-`docker compose down -v` also deletes the runbook index and all saved incidents. Known limits: only the supervisor sees the recalled incidents (the agents do not), similarity is on the question plus the investigation text so a very differently worded alert may not match, the 0.6 threshold was tuned on the demo data only, and a 4B model sometimes routes a how-to question to the logs agent.
-
-## Background runs (HTTP API, Redis, Celery)
-
-`api` (FastAPI, host port 8765) only stores the run and queues a job in `redis`; the `worker` (Celery, concurrency 1) runs the same graph, PostgreSQL checkpointer and Chroma memory as the CLI. Run records live in the `runs` table (created on API start) with the states `QUEUED`, `RUNNING`, `WAITING_HUMAN`, `DONE`, `FAILED` and `EXPIRED`. The run id is the LangGraph thread id.
+## Tests and evaluation
 
 ```sh
-docker compose up -d api worker      # also starts ollama, postgres, chroma and redis
-curl -X POST localhost:8765/runs -H 'content-type: application/json' -d '{"question": "what is wrong with alert 123? ..."}'
-# -> {"id":"<id>","status":"QUEUED"}   (HTTP 202, returns at once)
-curl localhost:8765/runs/<id>        # status, step (graph node that finished last), answer when DONE, escalation when WAITING_HUMAN
-curl -X POST localhost:8765/runs/<id>/resume -H 'content-type: application/json' -d '{"decision": "approve", "note": "off-peak window"}'   # or "reject"
+docker compose run --rm tests                     # backend, fake LLM, no Ollama needed
+docker compose run --rm --no-deps frontend npm test   # UI tests (Vitest)
+docker compose run --rm eval                      # real model; needs the model pulled; several minutes on CPU
 ```
 
-When the graph hits `interrupt()` the task ends, the run becomes `WAITING_HUMAN` and the worker is free (`docker compose exec worker celery -A app.tasks inspect active` is empty). `resume` queues a second task that continues from the checkpoint. A resume of a run that is not waiting gives 409, an unknown id gives 404. The CLI still works and uses the same checkpoints, but it does not create `runs` rows.
+The backend tests cover the graph flow, every escalation rule, pause and resume, the API, the event stream, the step limit, retries, expiry and the per-agent model setting.
 
-### Progress events, step limit, retries and expiry (stage 7)
+**Evaluation.** `data/eval_cases.yaml` has 11 cases (question, expected agent, whether the run should pause). `eval` runs each one through the real model and reports delegation and escalation accuracy. The cases were not tuned: the prompts were not changed to fit them.
 
-`GET /runs/{id}/events` is a Server-Sent Events stream. The Celery task publishes events to a Redis stream per run (`status` changes, `agent` = a graph node started, `tool` = a tool was called with its arguments, `decision` = a human answered, stage 9), each with a UTC timestamp. Since stage 9 the stream first replays the run's whole history from the start (including earlier pauses and resumes), then follows new events. It ends with an `end` event when the run is in `DONE`, `FAILED`, `EXPIRED` or `WAITING_HUMAN` (reconnect after a resume), with a `: keepalive` comment every 15 s of silence. The Redis stream expires 24 h after its last event; for older runs only the current status is sent.
-
-```sh
-curl -N localhost:8765/runs/<id>/events
-```
-
-- Step limit: a tool agent (logs, runbooks) may make at most `MAX_STEPS` model calls per question (default 5, env var of the `worker`). Hitting it does not fail the run: it pauses as `WAITING_HUMAN` with the reason `step limit reached ...`, and approve or reject (with a note) only records the human's decision in the answer.
-- Timeouts: every model call has a client timeout of `MODEL_TIMEOUT_SECONDS` (default 300, generous for CPU inference).
-- Retries: a transient error (Ollama not reachable, model call timed out, database connection lost) puts the run back to `QUEUED` and Celery retries the task up to 3 times with 5 s, 10 s, 20 s backoff, then the run is `FAILED` (`gave up after 3 retries`). Any other error is a logic error: `FAILED` at once, no retry.
-- Expiry: a run that enters `WAITING_HUMAN` gets a deadline of `ESCALATION_TTL_SECONDS` (default 3600; env var read by `api` and `worker`). After it the API turns the run into `EXPIRED` (decision `expired`, the action is not taken) and `resume` returns 409. For a demo: `ESCALATION_TTL_SECONDS=30 docker compose up -d api worker`.
-
-Known limits: the step limit counts model calls of one tool agent, not the whole run; a retry of a run that failed half way restarts the graph from the start of the question (the conversation may then hold the question twice); the expiry is only recorded in `runs`, the paused checkpoint stays in PostgreSQL (so the CLI `--pending` still lists it); an SSE client may see the current `RUNNING` status twice right after connecting; one worker with concurrency 1 because the CPU-only model is the bottleneck, so runs queue; the first run after the model was unloaded is slow while Ollama loads it (minutes when RAM is short); the API has no authentication.
-
-## Web UI (stages 8 and 9)
-
-React + TypeScript (Vite, Tailwind CSS) in `frontend/`, served by the Vite dev server in the `frontend` container. The browser only talks to that server; it proxies `/api/*` to the `api` service, so no CORS setup is needed.
-
-```sh
-docker compose up -d frontend worker   # also starts api, ollama, postgres, chroma and redis
-# open http://localhost:5173
-docker compose run --rm --no-deps frontend npm test   # frontend tests (Vitest + Testing Library)
-```
-
-- Home: a form to start a run (`POST /runs`) and the list of runs, newest first (`GET /runs`, polled every 3 s).
-- Pending queue (stage 9, home page): runs in `WAITING_HUMAN` (`GET /runs?status=WAITING_HUMAN`, polled every 3 s) with the proposed action and service, the reason, the summary and a countdown to the deadline.
-- Run page (`#/runs/<id>`): the timeline from the SSE endpoint (status changes, which agent started, which tool was called with which arguments, the human decision) and the final report when the run is `DONE`. A finished run opened later shows its whole timeline.
-- Answering an escalation (stage 9): on the page of a `WAITING_HUMAN` run, **Approve** or **Reject** with an optional note call `POST /runs/<id>/resume`; the page reconnects to the stream and shows `QUEUED`, `RUNNING` and `DONE` with the final report, and the decision (status, note, time) stays visible on the page and in the timeline. If the run was already decided or expired (409) the page says so and reloads the run; an `EXPIRED` run is shown as closed. There is no "edit the proposed action" option, by decision of the owner. The API has no authentication, so the decision does not record who decided.
-
-| New alert | Live timeline | Waiting for a human (read-only, stage 8) | Final report |
-| --- | --- | --- | --- |
-| ![form](docs/screenshots/01-new-alert-form.png) | ![timeline](docs/screenshots/02-live-timeline.png) | ![waiting](docs/screenshots/03-waiting-human-read-only.png) | ![done](docs/screenshots/04-done-final-report.png) |
-
-Stage 9 (real model, driven only through the browser):
-
-| Pending queue | Decision form | Approved, final report | Rejected, final report |
-| --- | --- | --- | --- |
-| ![queue](docs/screenshots/05-pending-queue.png) | ![form](docs/screenshots/06-decision-form.png) | ![approved](docs/screenshots/07-approved-final-report.png) | ![rejected](docs/screenshots/08-rejected-final-report.png) |
-
-Known limits: the Redis history of a run expires 24 h after its last event; a page opened while a run is queued replays the history and follows it (a transient error retry can add a few extra status lines); the dev server is used (no production build or nginx image); the list shows the latest 50 runs; the pending queue and run list are polled every 3 s, not streamed.
-
-## Quality: tests, evaluation, logs (stage 10)
-
-```sh
-docker compose run --rm tests   # fake LLM, no Ollama needed; graph flow, escalation rules, pause/resume, API, events, logs
-docker compose run --rm eval    # real model; needs `ollama pull` done (see above); takes a few minutes on CPU
-```
-
-**Evaluation.** `data/eval_cases.yaml` holds 11 cases (question, expected agent, whether the run should pause for a human): critical and standard services, restart, rollback and scale-up proposals, investigations, how-to questions and general questions. `eval` runs each in its own thread (`eval-<case>-<suffix>`), without the API, UI or Celery, and without the incident memory (so results do not depend on earlier demo runs). Its checkpoints are deleted afterwards, so no paused eval run stays in `--pending`. It prints per-case expected vs actual agent and escalation with seconds, then the totals. The cases are not tuned: the prompts were not changed to fit them.
-
-Latest result (`qwen3:4b-instruct-2507-q4_K_M` for every agent, CPU only):
+Latest result, `qwen3:4b-instruct-2507-q4_K_M` for every agent (CPU only):
 
 ```
 case                           agent want agent got  esc want  esc got  seconds
@@ -148,8 +155,86 @@ Escalation accuracy: 10/11 (91%)
 Total time: 316s
 ```
 
-The one miss: for `investigate-critical-restart` the logs agent proposed `none checkout-api` instead of a restart, so the rule never fired. The escalation rule itself is deterministic and covered by the tests; what varies is the model's proposal. With 11 cases and a 4B model, one run is a rough signal, not a benchmark, and results vary between runs.
+The one miss: the logs agent proposed `none` instead of a restart, so the escalation rule never fired. The rule is deterministic and tested; what varies is the model's proposal. With 11 cases and a 4B model this is a rough signal, not a benchmark, and results vary between runs.
 
-**Structured logs.** The CLI, the worker and the API write one JSON object per line on stderr (`app/logs.py`, standard library): `ts`, `level`, `logger`, `run_id` (the thread id), `event` and event fields. Every graph node logs `event: "node"` with `node`, `outcome` (`done`, `paused` or `error`) and `duration_ms`; tool calls and results, proposed actions, escalations, run status changes (`event: "status"`) and the run duration (`run_executed`) are logged too. Example: `docker compose logs worker | grep '"run_id": "<id>"'`. Uvicorn's own access lines keep their plain format.
+## Switching a model
 
-To change the model, edit `config/agents.yaml` (one model per agent), pull the new model with `ollama pull`, and run again. No rebuild is needed.
+Each agent's model is set in `config/agents.yaml` and nowhere else:
+
+```yaml
+supervisor:
+  model: qwen3:4b-instruct-2507-q4_K_M
+worker:
+  model: llama3.2:3b        # changed from qwen3:4b-instruct-2507-q4_K_M
+logs:
+  model: qwen3:4b-instruct-2507-q4_K_M
+runbooks:
+  model: qwen3:4b-instruct-2507-q4_K_M
+```
+
+```sh
+docker compose exec ollama ollama pull llama3.2:3b
+docker compose restart worker      # the file is read when a run starts; the CLI and eval pick it up on their next start
+```
+
+No rebuild and no code change. A test (`backend/tests/test_model_config.py`) proves that each agent receives the model named in its own entry.
+
+**Measured swap.** `worker` was set to `llama3.2:3b` (it has no tools and no escalation role, so it is the lowest-risk agent to change) and the same evaluation was run:
+
+```
+case                           agent want agent got  esc want  esc got  seconds
+investigate-critical-restart   logs       logs       True      True       127.5
+investigate-critical-rollback  logs       logs       True      False       88.5
+investigate-standard-restart   logs       logs       False     False       62.7
+investigate-resolved-alert     logs       logs       False     False       41.0
+investigate-critical-scale-up  logs       logs       False     False      113.9
+service-health-check           logs       logs       False     False       24.9
+howto-crashloop                runbooks   runbooks   False     False      122.5
+howto-max-connections          runbooks   runbooks   False     False       95.5
+howto-disk-usage               runbooks   runbooks   False     False       49.9
+general-probes                 worker     worker     False     False       48.6
+general-slo                    worker     worker     False     False       44.3
+
+Delegation accuracy: 11/11 (100%)
+Escalation accuracy: 10/11 (91%)
+Total time: 819s
+```
+
+| | all qwen (baseline) | worker on llama3.2:3b |
+| --- | --- | --- |
+| Delegation | 11/11 | 11/11 |
+| Escalation | 10/11 | 10/11 |
+| Total time | 316 s | 819 s |
+
+Delegation and escalation are the same. The escalation miss moved to a different case (the logs agent, still on qwen, proposes differently from run to run), which shows the run-to-run noise rather than an effect of the swap. The mix was also much slower, because every switch between the two models makes Ollama unload one and load the other, and the run was made on a busy machine. The default stays all `qwen3:4b-instruct-2507-q4_K_M`: the mix is not better. Ollama keeps one model loaded (`OLLAMA_MAX_LOADED_MODELS=1`), so alternating between two models adds a model reload each time, and only 2 of the 11 cases reach the worker, so the eval says little about answer quality there.
+
+## Repository layout
+
+| Path | Content |
+| --- | --- |
+| `backend/app/graph.py` | the LangGraph graph, escalation rule, step limit |
+| `backend/app/tools.py`, `memory.py` | SQL tools, ChromaDB memory |
+| `backend/app/api.py`, `tasks.py`, `runs.py`, `events.py` | HTTP API, Celery tasks, run records, event stream |
+| `backend/app/main.py`, `evaluate.py` | CLI, evaluation |
+| `backend/tests/` | tests with a fake LLM |
+| `frontend/` | React UI |
+| `config/agents.yaml` | model per agent |
+| `data/` | fictional data (`seed.sql`), runbooks, evaluation cases |
+| `docs/decisions/` | architecture decision records |
+| `docs/plano.md` | the project plan (in Portuguese) |
+
+Fictional data is loaded into the `pgdata` volume the first time PostgreSQL starts. To reseed after editing `data/seed.sql`, remove that volume: `docker compose down && docker volume rm agent-orchestration-system_pgdata`. Structured JSON logs (one object per line, with `run_id`) are on stderr: `docker compose logs worker | grep '"run_id": "<id>"'`.
+
+## Limitations and what I would do next
+
+- **Small local model.** A 4B model sometimes routes a question to the wrong agent or proposes `none` where a restart was expected. Next: a larger model or a hosted one by configuration, and an evaluation with more cases and repeated runs.
+- **Narrow escalation rules.** Only `restart` and `rollback` on critical services escalate. Next: more rules from the plan (low confidence, missing evidence) and a policy file instead of code.
+- **Nothing is executed.** Decisions are only recorded. Next: real, audited tools behind the approval.
+- **No authentication.** Local use only; the decision does not record who decided. Next: login and per-user audit.
+- **One worker, CPU inference.** Runs queue. Next: GPU or a remote model server and more workers.
+- **Dev setup.** The UI uses the Vite dev server; Redis history of a run expires after 24 h; the list shows the latest 50 runs.
+- **Memory is tuned on demo data.** The similarity threshold for recalled incidents (0.6) was chosen on the fictional data only.
+
+## License
+
+[MIT](LICENSE), copyright 2026 itsmerizzi.

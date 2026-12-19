@@ -44,6 +44,7 @@ services:
       retries: 20
 
   app:
+    profiles: ["tools"]  # one-off commands, not started by `docker compose up`
     build: ./backend
     environment:
       CHROMA_HOST: chroma
@@ -63,6 +64,7 @@ services:
         condition: service_healthy
 
   eval:
+    profiles: ["tools"]  # one-off commands, not started by `docker compose up`
     build: ./backend
     entrypoint: ["python", "-m", "app.evaluate"]
     environment:
@@ -143,6 +145,7 @@ services:
       - api
 
   tests:
+    profiles: ["tools"]  # one-off commands, not started by `docker compose up`
     build: ./backend
     entrypoint: ["python", "-m", "pytest", "-q"]
     environment:

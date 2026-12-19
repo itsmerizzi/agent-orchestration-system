@@ -272,6 +272,8 @@ README com diagrama, passo a passo de execução, GIF ou capturas do demo, ADRs 
 
 **Pronto quando:** uma pessoa de fora clona o repositório, roda `docker compose up` e consegue repetir o demo seguindo só o README; trocar o modelo de um agente é feito apenas pela configuração.
 
+**Concluído.** **Como ficou (nota de implementação):** README reescrito para quem visita o portfólio (o que é, diagramas Mermaid da arquitetura e do fluxo dos agentes, regra de escalonamento, stack, passo a passo a partir de um clone novo, uso da UI, testes, avaliação, troca de modelo e limitações); seis ADRs curtos em `docs/decisions/` (supervisor com grafo explícito, `interrupt()` com checkpoint, regras determinísticas de escalonamento, modelo por agente em configuração, PostgreSQL e ChromaDB, só Ollama local); licença MIT (`LICENSE`, titular `itsmerizzi`, 2026). O modelo de cada agente já era lido por agente em `config/agents.yaml`; o teste `test_model_config.py` prova que cada agente recebe o modelo da sua própria entrada. A troca foi medida com `llama3.2:3b` no agente `worker` (sem ferramentas e sem papel no escalonamento): delegação 11/11 e escalonamento 10/11, iguais ao baseline com tudo em `qwen3:4b-instruct-2507-q4_K_M`, mas 819 s contra 316 s, porque o Ollama mantém um modelo carregado e recarrega a cada troca. O padrão continua tudo em qwen. Os serviços `app`, `eval` e `tests` ganharam o perfil `tools`, para que `docker compose up` suba só o sistema e não rode a avaliação e os testes. O passo a passo do README foi seguido literalmente: build, download do modelo, um alerta até a pausa e uma rejeição até o relatório final.
+
 ## 11. Estratégia de custo e desempenho
 
 - Custo zero: nenhum serviço pago; Ollama local. Chaves de Claude ou OpenAI só serão usadas se o dono decidir, e apenas por configuração.
@@ -300,17 +302,17 @@ Disponibilidade estimada: aproximadamente **7 horas por semana**, um estágio po
 1. **Caso de uso:** opção C, triagem de incidentes (DevOps).
 2. **Modelo inicial:** `qwen3:4b-instruct-2507-q4_K_M` para todos os agentes. O `qwen3:4b` padrão do Ollama sempre "pensa" e levou 4 a 6 minutos por resposta em CPU, então foi trocado pela variante sem raciocínio.
 3. **Idioma do demo:** inglês (alertas, logs, runbooks, prompts e respostas).
+4. **Frontend:** React + TypeScript, Vite e Tailwind CSS, sem outra biblioteca de UI.
+5. **Embeddings do ChromaDB:** modelo padrão do Chroma (MiniLM, roda no container do app), sem modelo de embeddings no Ollama.
+6. **Progresso em tempo real:** SSE.
+7. **Troca de provedor:** basta provar a troca entre dois modelos do Ollama (`llama3.2:3b` como segundo modelo); sem Claude nem OpenAI.
+8. **Autenticação:** sem login (uso local).
+9. **Licença e repositório:** MIT, titular `itsmerizzi`, 2026; repositório público `itsmerizzi/agent-orchestration-system`.
 
 ### Em aberto
 
-1. **Limite de RAM do Ollama:** qual limite de RAM o container do Ollama pode usar? (Hoje: cerca de 5 GB livres.)
-2. **Dados e ferramentas:** quer que a base fictícia tenha tamanho pequeno (algumas dezenas de alertas, serviços e runbooks) mesmo? Isso basta para o demo.
-3. **Embeddings do ChromaDB:** usar um modelo de embeddings pequeno do próprio Ollama (por exemplo `nomic-embed-text`) ou o modelo padrão do ChromaDB? O primeiro exige um segundo modelo carregado.
-4. **Frontend:** decidido: React + TypeScript, Vite e Tailwind CSS, sem outra biblioteca de UI.
-5. **Progresso em tempo real:** SSE (recomendado, mais simples) ou WebSocket?
-6. **Troca de provedor:** o estágio 11 deve incluir um teste real com Claude ou OpenAI, ou basta provar a troca entre dois modelos do Ollama?
-7. **Autenticação:** sem login na primeira versão (uso local), certo?
-8. **Licença e nome do repositório público:** qual licença (por exemplo MIT) e qual nome no GitHub?
+1. **Limite de RAM do Ollama:** qual limite de RAM o container do Ollama pode usar? (Hoje: cerca de 5 GB livres; o README pede cerca de 8 GB livres no total.)
+2. **Dados e ferramentas:** a base fictícia continua pequena (alguns serviços, três alertas e poucos runbooks), o que basta para o demo.
 
 ---
 
