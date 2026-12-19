@@ -10,7 +10,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from app import events, runs
+from app import events, logs, runs
 from app.tasks import resume_run, start_run
 
 
@@ -25,6 +25,7 @@ async def _expire_loop():
 
 @asynccontextmanager
 async def lifespan(_):
+    logs.setup()
     runs.setup()  # creates the runs table on first start
     sweeper = asyncio.create_task(_expire_loop())
     yield

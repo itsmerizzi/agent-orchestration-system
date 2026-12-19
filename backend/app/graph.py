@@ -1,4 +1,5 @@
 import logging
+import time
 import re
 from typing import Annotated, TypedDict
 
@@ -7,8 +8,10 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.config import get_stream_writer
+from langgraph.errors import GraphInterrupt
 from langgraph.types import interrupt
 
+from app.logs import event, run_id_var
 from app.memory import search_runbooks
 from app.tools import TOOLS, service_tier
 
@@ -69,6 +72,26 @@ def _transcript(messages) -> str:
     return "\n".join(f"{'User' if m.type == 'human' else 'Assistant'}: {m.content}" for m in turns)
 
 
+def timed(name, fn):
+    """Wrap a node: sets the run id for the logs and logs one `node` event with its duration and outcome."""
+
+    def node(state: State, config: RunnableConfig) -> State:
+        run_id_var.set(config.get("configurable", {}).get("thread_id"))
+        start, outcome = time.monotonic(), "done"
+        try:
+            return fn(state, config) if "config" in fn.__code__.co_varnames[: fn.__code__.co_argcount] else fn(state)
+        except GraphInterrupt:
+            outcome = "paused"  # waiting for a human, not an error
+            raise
+        except Exception:
+            outcome = "error"
+            raise
+        finally:
+            event(log, "node", node=name, outcome=outcome, duration_ms=round((time.monotonic() - start) * 1000))
+
+    return node
+
+
 def build_graph(supervisor_llm, worker_llm, logs_llm, checkpointer=None, runbooks_llm=None, memory=None, max_steps=MAX_TOOL_STEPS):
     """`memory` is the app.memory module (or a stand-in); without it the graph has no long-term memory."""
 
@@ -85,7 +108,7 @@ def build_graph(supervisor_llm, worker_llm, logs_llm, checkpointer=None, runbook
                 "Reply with only the agent name.",
                 "Similar past incidents (with the human decision) are given for context. Reply with only the agent name.",
             ) + "\n\nSimilar past incidents:\n" + "\n".join(f"- {r}" for r in recalled)
-            log.info("recalled %d similar incident(s)", len(recalled))
+            event(log, "recalled_incidents", count=len(recalled))
         reply = _text(supervisor_llm.invoke(prompt)).lower()
         # shortcut: unknown reply falls back to the general worker, revisit with a retry or escalation
         return {
@@ -112,10 +135,10 @@ def build_graph(supervisor_llm, worker_llm, logs_llm, checkpointer=None, runbook
                     answer = _text(reply)
                     return {"answer": answer, "messages": [*messages[start:-1], AIMessage(answer)]}
                 for call in reply.tool_calls:
-                    log.info("tool call: %s(%s)", call["name"], call["args"])
+                    event(log, "tool_call", tool=call["name"], args=call["args"])
                     get_stream_writer()({"name": call["name"], "args": call["args"]})
                     result = tools[call["name"]].invoke(call["args"]) if call["name"] in tools else "unknown tool"
-                    log.info("tool result: %s", result)
+                    event(log, "tool_result", tool=call["name"], result=result)
                     messages.append(ToolMessage(result, tool_call_id=call["id"]))
             answer = f"Stopped: step limit ({max_steps} model calls) reached without a final answer."
             return {"answer": answer, "messages": [*messages[start:], AIMessage(answer)], "limit_hit": True}
@@ -129,14 +152,14 @@ def build_graph(supervisor_llm, worker_llm, logs_llm, checkpointer=None, runbook
         reply = _text(logs_llm.invoke(PROPOSE_PROMPT + state["answer"])).lower()
         action = next((a for a in ACTIONS if a in reply), "none")
         service = re.search(r"[a-z0-9]+(?:-[a-z0-9]+)+", reply.replace(action, ""))
-        log.info("proposed action: %s", reply.strip())
+        event(log, "proposed_action", reply=reply.strip())
         return {"action": {"action": action, "service": service.group() if service else None}}
 
     def escalate(state: State) -> State:
         action = state["action"]
         # deterministic rule, the model never decides whether a human is needed
         if action["action"] in DESTRUCTIVE and service_tier(action["service"]) == "critical":
-            log.info("escalating to a human: %s on critical service %s", action["action"], action["service"])
+            event(log, "escalating", action=action["action"], service=action["service"])
             decision = interrupt(
                 {
                     "reason": f"{action['action']} on critical service {action['service']}",
@@ -183,16 +206,16 @@ def build_graph(supervisor_llm, worker_llm, logs_llm, checkpointer=None, runbook
         return {"answer": answer, "messages": [AIMessage(line)]}
 
     g = StateGraph(State)
-    g.add_node("supervisor", supervisor)
-    g.add_node("worker", worker)
-    g.add_node("logs", logs)
-    g.add_node("runbooks", runbooks)
-    g.add_node("propose", propose)
-    g.add_node("escalate", escalate)
-    g.add_node("report", report)
+    g.add_node("supervisor", timed("supervisor", supervisor))
+    g.add_node("worker", timed("worker", worker))
+    g.add_node("logs", timed("logs", logs))
+    g.add_node("runbooks", timed("runbooks", runbooks))
+    g.add_node("propose", timed("propose", propose))
+    g.add_node("escalate", timed("escalate", escalate))
+    g.add_node("report", timed("report", report))
     g.add_edge(START, "supervisor")
     g.add_conditional_edges("supervisor", lambda s: s["next"], {a: a for a in AGENTS})
-    g.add_node("limit", limit)
+    g.add_node("limit", timed("limit", limit))
     g.add_edge("worker", END)
     g.add_conditional_edges("runbooks", lambda s: "limit" if s["limit_hit"] else "end", {"limit": "limit", "end": END})
     g.add_conditional_edges("logs", lambda s: "limit" if s["limit_hit"] else "propose", {"limit": "limit", "propose": "propose"})

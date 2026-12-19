@@ -1,10 +1,13 @@
 """Progress events of a run: one Redis stream per run, written by the Celery tasks, read by the SSE endpoint."""
 import json
+import logging
 import os
 from datetime import datetime, timezone
 from functools import cache
 
 import redis
+
+from app.logs import event
 
 
 @cache
@@ -19,6 +22,8 @@ def _key(run_id: str) -> str:
 def publish(run_id: str, type: str, **data) -> None:
     """type is `status`, `agent` (a graph node started) or `tool` (a tool was called)."""
     ts = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+    if type == "status":  # run lifecycle line in the structured log (API and worker both publish through here)
+        event(logging.getLogger("runs"), "status", run_id=run_id, status=data["status"])
     r = _redis()
     r.xadd(_key(run_id), {"data": json.dumps({"type": type, "ts": ts, **data})}, maxlen=1000, approximate=True)
     r.expire(_key(run_id), 86400)

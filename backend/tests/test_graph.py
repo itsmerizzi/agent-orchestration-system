@@ -34,8 +34,9 @@ def test_supervisor_delegates_to_logs_and_tool_is_called(caplog):
     result = graph.invoke({"question": "what is wrong with alert 123?"})
     assert result["next"] == "logs"
     assert result["answer"] == "Pool exhausted."
-    assert "tool call: get_alert({'alert_id': 123})" in caplog.text
-    assert "5xx error rate" in caplog.text  # real row from the seeded DB
+    calls = [r for r in caplog.records if r.getMessage() == "tool_call"]
+    assert calls[0].fields == {"tool": "get_alert", "args": {"alert_id": 123}}
+    assert any("5xx error rate" in r.fields.get("result", "") for r in caplog.records if hasattr(r, "fields"))  # real row from the seeded DB
 
 
 def test_get_alert():
